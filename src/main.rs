@@ -1,0 +1,1281 @@
+use anyhow::{anyhow, bail, Result};
+use clap::{Parser, Subcommand};
+use evo::config::{self, Config, PROVIDER_NAMES};
+use evo::db::{self, Store};
+use evo::eval;
+use evo::learning;
+use evo::memory;
+use evo::providers::{http_client, truncate};
+use evo::sched;
+use chrono::Local;
+use evo::router;
+use evo::runtime::{Agent, AgentOptions, RunOptions};
+use evo::tools;
+use evo::ui;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+#[derive(Parser)]
+#[command(name = "evo", version, about = "EVO - self-improving AI agent runtime (Rust)")]
+struct Cli {
+    /// Data directory (default: .evo or $EVO_HOME)
+    #[arg(long, global = true)]
+    dir: Option<PathBuf>,
+    #[command(subcommand)]
+    cmd: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Create the data directory, default config and database
+    Init,
+    /// Show or change configuration
+    Config {
+        #[command(subcommand)]
+        cmd: ConfigCmd,
+    },
+    /// Select or test model providers
+    Provider {
+        #[command(subcommand)]
+        cmd: ProviderCmd,
+    },
+    /// List models from an OpenRouter-compatible catalog
+    Models {
+        #[arg(long, default_value = "openrouter")]
+        provider: String,
+        /// Show only free (zero-price) models
+        #[arg(long)]
+        free: bool,
+        /// Show only tool-capable models
+        #[arg(long)]
+        tools_only: bool,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
+    /// List available tools and their permission class
+    Tools,
+    /// Run a task with the agent
+    Run(RunArgs),
+    /// Interactive chat session
+    Chat {
+        /// Auto-approve destructive/external tools
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Inspect, pause, resume or cancel tasks
+    Tasks {
+        #[command(subcommand)]
+        cmd: TasksCmd,
+    },
+    /// Search and add memories
+    Memory {
+        #[command(subcommand)]
+        cmd: MemoryCmd,
+    },
+    /// List, show and test skills
+    Skills {
+        #[command(subcommand)]
+        cmd: SkillsCmd,
+    },
+    /// Evolution proposals, approvals and rollback
+    Evolution {
+        #[command(subcommand)]
+        cmd: EvoCmd,
+    },
+    /// Benchmarks and evaluation runs
+    Eval {
+        #[command(subcommand)]
+        cmd: EvalCmd,
+    },
+    /// Show runtime status
+    Status,
+    /// Show the audit log
+    Audit {
+        #[arg(long, default_value_t = 20)]
+        limit: i64,
+    },
+    /// Run one tool directly, for testing: evo tool browser_open '{"url":"https://example.com"}'
+    Tool {
+        name: String,
+        #[arg(default_value = "{}")]
+        args: String,
+    },
+    /// Start the web dashboard, REST API, WebSocket events and scheduler
+    Serve {
+        #[arg(long, default_value_t = 8787)]
+        port: u16,
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+    },
+    /// Test the tool sandbox (local or Docker)
+    Sandbox {
+        #[command(subcommand)]
+        cmd: SandboxCmd,
+    },
+    /// MCP servers: list tools and call them
+    Mcp {
+        #[command(subcommand)]
+        cmd: McpCmd,
+    },
+    /// Scheduled tasks (interval or cron)
+    Schedule {
+        #[command(subcommand)]
+        cmd: ScheduleCmd,
+    },
+    /// Database tools (PostgreSQL mirror sync)
+    Db {
+        #[command(subcommand)]
+        cmd: DbCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum ConfigCmd {
+    /// Print the effective configuration (keys are masked)
+    Show,
+    /// Set a value, e.g. `evo config set provider openai`, `evo config set openrouter.mode default`
+    Set { key: String, value: String },
+    /// Store an API key in the local secrets file (never commit it)
+    SetKey { provider: String, key: String },
+}
+
+#[derive(Subcommand)]
+enum ProviderCmd {
+    /// List all providers and their configuration
+    List,
+    /// Change the active provider
+    Use { provider: String },
+    /// Check connectivity and list candidate models
+    Test { provider: Option<String> },
+}
+
+#[derive(Parser, Debug)]
+struct RunArgs {
+    /// The objective for the agent
+    objective: Vec<String>,
+    #[arg(long)]
+    session: Option<String>,
+    #[arg(long)]
+    max_steps: Option<u32>,
+    /// Auto-approve destructive/external tools
+    #[arg(long)]
+    yes: bool,
+    /// Print events and the final result as JSON
+    #[arg(long)]
+    json: bool,
+    /// Skip the learning loop after the task
+    #[arg(long)]
+    no_learn: bool,
+    /// Override the provider for this run
+    #[arg(long)]
+    provider: Option<String>,
+    /// Override the model for this run
+    #[arg(long)]
+    model: Option<String>,
+    /// OpenRouter model mode: free | default
+    #[arg(long)]
+    model_mode: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum TasksCmd {
+    List {
+        #[arg(long, default_value_t = 20)]
+        limit: i64,
+    },
+    Show { id: String },
+    Pause { id: String },
+    Cancel { id: String },
+    /// Resume an interrupted or paused task
+    Resume {
+        id: String,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        max_steps: Option<u32>,
+    },
+}
+
+#[derive(Subcommand)]
+enum MemoryCmd {
+    Search {
+        query: Vec<String>,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+    List {
+        #[arg(long, default_value_t = 20)]
+        limit: i64,
+    },
+    Add {
+        /// semantic | episodic
+        #[arg(long, default_value = "semantic")]
+        kind: String,
+        content: Vec<String>,
+    },
+    /// Build or refresh vector embeddings for all memories (local or Qdrant)
+    Reindex,
+}
+
+#[derive(Subcommand)]
+enum SkillsCmd {
+    List,
+    Show { id: String },
+    /// Validate a skill and promote it from candidate to active on success
+    Test { id: String },
+}
+
+#[derive(Subcommand)]
+enum EvoCmd {
+    List {
+        #[arg(long, default_value_t = 30)]
+        limit: i64,
+    },
+    Show { id: String },
+    Approve { id: String },
+    Reject { id: String },
+    /// Roll back the active version of a kind (default: strategy)
+    Rollback {
+        #[arg(long, default_value = "strategy")]
+        kind: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum EvalCmd {
+    /// Run the benchmark suite (optionally gating a strategy proposal)
+    Run {
+        #[arg(long)]
+        proposal: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    List {
+        #[arg(long, default_value_t = 20)]
+        limit: i64,
+    },
+}
+
+#[derive(Subcommand)]
+enum SandboxCmd {
+    /// Run a shell command and a Python snippet in the configured sandbox
+    Test,
+}
+
+#[derive(Subcommand)]
+enum McpCmd {
+    /// Connect to the configured MCP servers and list their tools
+    List,
+    /// Call an MCP tool: evo mcp call mcp_<server>_<tool> '{"arg":"value"}'
+    Call {
+        tool: String,
+        #[arg(default_value = "{}")]
+        args: String,
+    },
+    /// Add (or replace) a stdio MCP server: evo mcp add <name> <command> [args...]
+    Add {
+        name: String,
+        command: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Remove an MCP server by name
+    Remove { name: String },
+}
+
+#[derive(Subcommand)]
+enum ScheduleCmd {
+    /// List schedules
+    List,
+    /// Add a schedule: --every 30m | --every 2h | --every 1d  or  --cron "0 9 * * *"
+    Add {
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        every: Option<String>,
+        #[arg(long)]
+        cron: Option<String>,
+        /// Approve tools that need approval without asking
+        #[arg(long)]
+        yes: bool,
+        objective: Vec<String>,
+    },
+    Remove { id: String },
+    Enable { id: String },
+    Disable { id: String },
+    /// Run a schedule once now
+    Run { id: String },
+    /// Run the scheduler loop in the foreground
+    Start,
+}
+
+#[derive(Subcommand)]
+enum DbCmd {
+    /// Copy all SQLite records into the configured PostgreSQL database
+    Sync,
+}
+
+fn resolve_dir(cli_dir: &Option<PathBuf>) -> PathBuf {
+    if let Some(d) = cli_dir {
+        return d.clone();
+    }
+    if let Ok(home) = std::env::var("EVO_HOME") {
+        if !home.trim().is_empty() {
+            return PathBuf::from(home);
+        }
+    }
+    PathBuf::from(".evo")
+}
+
+/// Split the primary route into (model pool preview, openrouter mode).
+fn route_parts(cfg: &Config, router: Option<&router::Router>) -> (String, String) {
+    let mode = if cfg.provider == "openrouter" {
+        cfg.provider_cfg(&cfg.provider).map(|c| c.model_mode.clone()).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let models = router
+        .and_then(|r| r.describe().into_iter().next())
+        .and_then(|d| d.split('[').nth(1).map(|s| s.trim_end_matches(']').to_string()))
+        .unwrap_or_default();
+    let models = if models.chars().count() > 96 {
+        let mut s: String = models.chars().take(96).collect();
+        s.push_str("…");
+        s
+    } else {
+        models
+    };
+    (models, mode)
+}
+
+fn mask_key(k: &Option<String>) -> Option<String> {
+    k.as_ref().map(|v| {
+        if v.len() <= 6 {
+            "***".to_string()
+        } else {
+            format!("{}...{}", &v[..3], &v[v.len() - 3..])
+        }
+    })
+}
+
+fn redacted(cfg: &Config) -> Config {
+    let mut c = cfg.clone();
+    for name in PROVIDER_NAMES {
+        if let Some(p) = c.provider_cfg_mut(name) {
+            p.api_key = mask_key(&p.api_key);
+        }
+    }
+    c
+}
+
+fn apply_overrides(mut cfg: Config, args: &RunArgs) -> Result<Config> {
+    if let Some(p) = &args.provider {
+        if !PROVIDER_NAMES.contains(&p.as_str()) {
+            bail!("unknown provider '{}'. Valid: {}", p, PROVIDER_NAMES.join(", "));
+        }
+        cfg.provider = p.clone();
+    }
+    if let Some(m) = &args.model {
+        let p = cfg.provider.clone();
+        if let Some(c) = cfg.provider_cfg_mut(&p) {
+            c.model = m.clone();
+        }
+    }
+    if let Some(mode) = &args.model_mode {
+        if !matches!(mode.as_str(), "free" | "default") {
+            bail!("--model-mode must be 'free' or 'default'");
+        }
+        let p = cfg.provider.clone();
+        if let Some(c) = cfg.provider_cfg_mut(&p) {
+            c.model_mode = mode.clone();
+        }
+    }
+    Ok(cfg)
+}
+
+async fn make_agent(dir: &Path, cfg: Config, opts: AgentOptions) -> Result<Agent> {
+    evo::runtime::build_agent(dir, cfg, opts).await
+}
+
+#[tokio::main]
+async fn main() {
+    ui::init_terminal();
+    let cli = Cli::parse();
+    let dir = resolve_dir(&cli.dir);
+    if let Err(e) = run(cli, &dir).await {
+        eprintln!("error: {:#}", e);
+        std::process::exit(1);
+    }
+}
+
+async fn run(cli: Cli, dir: &Path) -> Result<()> {
+    match cli.cmd {
+        Commands::Init => {
+            std::fs::create_dir_all(dir)?;
+            let path = dir.join("config.toml");
+            if !path.exists() {
+                Config::default().save(dir)?;
+            }
+            let _ = Store::open(&config::db_path(dir))?;
+            std::fs::create_dir_all(config::workspace_dir(dir))?;
+            std::fs::create_dir_all(config::skills_dir(dir))?;
+            println!("initialized EVO in {}", std::fs::canonicalize(dir)?.display());
+            println!("config: {}", path.display());
+            println!("next: evo config set-key openrouter <key>   (or export OPENROUTER_API_KEY)");
+            println!("      evo config set openrouter.mode free    # free models only");
+            println!("      evo config set openrouter.mode default # paid + free mix");
+            println!("      evo serve                              # web dashboard + API + scheduler on http://127.0.0.1:8787");
+        }
+        Commands::Config { cmd } => {
+            let mut cfg = Config::load(dir)?;
+            match cmd {
+                ConfigCmd::Show => {
+                    println!("# data dir: {}", dir.display());
+                    println!("{}", toml::to_string_pretty(&redacted(&cfg))?);
+                }
+                ConfigCmd::Set { key, value } => {
+                    cfg.set_value(&key, &value)?;
+                    cfg.save(dir)?;
+                    println!("set {} = {}", key, value);
+                }
+                ConfigCmd::SetKey { provider, key } => {
+                    config::set_secret(dir, &provider, &key)?;
+                    println!("stored API key for '{}' in {}", provider, dir.join("secrets.toml").display());
+                }
+            }
+        }
+        Commands::Provider { cmd } => {
+            let mut cfg = Config::load(dir)?;
+            match cmd {
+                ProviderCmd::List => {
+                    println!("active provider: {}", cfg.provider);
+                    for name in PROVIDER_NAMES {
+                        let p = cfg.provider_cfg(name).unwrap();
+                        let key_state = if cfg.api_key(dir, name).is_some() { "key: set" } else if name == "ollama" { "key: not needed" } else { "key: missing" };
+                        let mode = if name == "openrouter" { p.model_mode.clone() } else { "-".into() };
+                        let model = if p.model.is_empty() { "(auto)".to_string() } else { p.model.clone() };
+                        println!("{:<11} {:<14} mode: {:<8} model: {}", name, key_state, mode, model);
+                    }
+                }
+                ProviderCmd::Use { provider } => {
+                    if !PROVIDER_NAMES.contains(&provider.as_str()) {
+                        bail!("unknown provider '{}'. Valid: {}", provider, PROVIDER_NAMES.join(", "));
+                    }
+                    cfg.provider = provider.clone();
+                    cfg.save(dir)?;
+                    println!("active provider set to {}", provider);
+                }
+                ProviderCmd::Test { provider } => {
+                    let name = provider.unwrap_or_else(|| cfg.provider.clone());
+                    let route = router::build_route(&cfg, dir, &name).await?;
+                    println!("provider: {}", route.provider_name);
+                    println!("mode: {}", route.mode);
+                    println!("candidate models: {}", route.candidates.join(", "));
+                    let health = route.provider.health_check(&route.candidates[0]).await?;
+                    println!("health: {}", health);
+                }
+            }
+        }
+        Commands::Models { provider, free, tools_only, limit } => {
+            let cfg = Config::load(dir)?;
+            if provider != "openrouter" {
+                bail!("model catalog listing is only implemented for 'openrouter'");
+            }
+            let p = &cfg.openrouter;
+            let client = http_client(60)?;
+            let mut models = evo::providers::openrouter::fetch_models(&client, &p.base_url).await?;
+            models.retain(|m| (!free || m.is_free()) && (!tools_only || m.supports_tools));
+            models.sort_by(|a, b| a.id.cmp(&b.id));
+            println!("{} models (mode: {})", models.len(), p.model_mode);
+            for m in models.iter().take(limit) {
+                let price = if m.is_free() {
+                    "free".to_string()
+                } else {
+                    format!("${:.4}/${:.4} per 1M", m.prompt_price * 1_000_000.0, m.completion_price * 1_000_000.0)
+                };
+                println!(
+                    "{:<60} ctx={:<8} tools={:<5} {}",
+                    m.id,
+                    m.context_length,
+                    if m.supports_tools { "yes" } else { "no" },
+                    price
+                );
+            }
+            if let Ok(rt) = router::build_route(&cfg, dir, "openrouter").await {
+                let chosen = rt.candidates.join(", ");
+                println!("\nEVO would try (in order): {}", chosen);
+            }
+        }
+        Commands::Tools => {
+            println!("{:<11} {:<12} {:<10} {}", "TOOL", "PERMISSION", "APPROVAL", "DESCRIPTION");
+            for d in tools::tool_defs() {
+                let perm = match d.permission {
+                    tools::Permission::ReadOnly => "read-only",
+                    tools::Permission::Write => "write",
+                    tools::Permission::Execute => "execute",
+                    tools::Permission::External => "external",
+                };
+                println!(
+                    "{:<11} {:<12} {:<10} {}",
+                    d.spec.name,
+                    perm,
+                    if d.destructive { "required" } else { "no" },
+                    truncate(&d.spec.description, 90)
+                );
+            }
+        }
+        Commands::Run(args) => {
+            let objective = args.objective.join(" ");
+            if objective.trim().is_empty() {
+                bail!("give an objective, e.g. evo run \"list the files in the workspace\"");
+            }
+            let cfg = apply_overrides(Config::load(dir)?, &args)?;
+            let opts = AgentOptions {
+                auto_approve: args.yes,
+                interactive: !args.yes && !args.json,
+                learning: !args.no_learn,
+                json_events: args.json,
+                quiet: false,
+            };
+            let mut agent = make_agent(dir, cfg.clone(), opts).await?;
+            if !args.json {
+                let (models, mode) = route_parts(&cfg, agent.router.as_ref());
+                ui::header(&cfg.provider, &mode, &models);
+            }
+            let task = agent
+                .run_task(&objective, RunOptions { session_id: args.session, max_steps: args.max_steps })
+                .await?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&task)?);
+            } else {
+                println!("\n=== Result (task {}) ===", task.id);
+                println!("status: {} | verified: {}", task.status, task.verified);
+                if let Some(r) = &task.result {
+                    println!("{}", r);
+                }
+                if let Some(e) = &task.error {
+                    println!("note: {}", e);
+                }
+            }
+        }
+        Commands::Chat { yes } => {
+            let cfg = Config::load(dir)?;
+            let learning = cfg.learning_enabled;
+            let opts = AgentOptions {
+                auto_approve: yes,
+                interactive: !yes,
+                learning,
+                json_events: false,
+                quiet: false,
+            };
+            let mut agent = make_agent(dir, cfg.clone(), opts).await?;
+            let (models, mode) = route_parts(&cfg, agent.router.as_ref());
+            let workspace = std::fs::canonicalize(&agent.workspace)
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| agent.workspace.display().to_string())
+                .trim_start_matches("\\\\?\\")
+                .to_string();
+            ui::banner(&cfg.provider, &mode, &models, &workspace);
+            let session = db::new_id("sess");
+            println!(
+                "  {} {}  {}",
+                ui::accent("EVO chat"),
+                ui::dim(&format!("· session {}", session)),
+                if agent.auto_approve { ui::ok("auto-approve on") } else { ui::dim("auto-approve off") }
+            );
+            println!("  {}", ui::dim("Type /help for commands. Press Ctrl+C to exit."));
+            println!();
+            loop {
+                ui::print_prompt();
+                let _ = std::io::stdout().flush();
+                let mut line = String::new();
+                let n = std::io::stdin().read_line(&mut line)?;
+                if n == 0 {
+                    println!();
+                    break;
+                }
+                let line = line.trim().to_string();
+                if line.is_empty() {
+                    continue;
+                }
+                if line == "/exit" || line == "/quit" {
+                    println!("  {}", ui::dim("Bye. Session saved."));
+                    break;
+                }
+                if line == "/yes" {
+                    agent.auto_approve = !agent.auto_approve;
+                    println!(
+                        "  {} {}",
+                        ui::accent("auto-approve"),
+                        if agent.auto_approve { ui::ok("on") } else { ui::warn("off") }
+                    );
+                    continue;
+                }
+                if line == "/help" {
+                    ui::help();
+                    continue;
+                }
+                if line == "/clear" {
+                    print!("\x1b[2J\x1b[3J\x1b[H");
+                    let _ = std::io::stdout().flush();
+                    continue;
+                }
+                if line.starts_with('/') {
+                    println!("  {} unknown command {} — try /help", ui::warn("⚠"), ui::dim(&line));
+                    continue;
+                }
+                println!();
+                let started = std::time::Instant::now();
+                match agent
+                    .run_task(&line, RunOptions { session_id: Some(session.clone()), max_steps: None })
+                    .await
+                {
+                    Ok(task) => ui::answer(
+                        &task.result.clone().unwrap_or_default(),
+                        task.verified,
+                        started.elapsed().as_secs_f64(),
+                        &task.id,
+                    ),
+                    Err(e) => {
+                        println!("  {} {} {:#}", ui::err("✘"), ui::err("error"), ui::dim(""));
+                        println!("  {}", e);
+                        println!();
+                    }
+                }
+            }
+        }
+        Commands::Tasks { cmd } => {
+            let store = Store::open(&config::db_path(dir))?;
+            match cmd {
+                TasksCmd::List { limit } => {
+                    let tasks = store.list_tasks(limit)?;
+                    if tasks.is_empty() {
+                        println!("no tasks yet");
+                    }
+                    for t in tasks {
+                        println!(
+                            "{}  {:<10} verified={:<5} {:<28} {}",
+                            t.id,
+                            t.status,
+                            t.verified,
+                            t.created_at,
+                            truncate(&t.objective, 70)
+                        );
+                    }
+                }
+                TasksCmd::Show { id } => show_task(&store, &id)?,
+                TasksCmd::Pause { id } => {
+                    let t = store.get_task(&id)?.ok_or_else(|| anyhow!("task '{}' not found", id))?;
+                    store.set_task_status(&id, "paused")?;
+                    println!("task {} was '{}' -> now 'paused' (checked before the next model step)", id, t.status);
+                }
+                TasksCmd::Cancel { id } => {
+                    let t = store.get_task(&id)?.ok_or_else(|| anyhow!("task '{}' not found", id))?;
+                    store.set_task_status(&id, "cancelled")?;
+                    println!("task {} was '{}' -> now 'cancelled'", id, t.status);
+                }
+                TasksCmd::Resume { id, yes, json, max_steps } => {
+                    let cfg = Config::load(dir)?;
+                    let opts = AgentOptions {
+                        auto_approve: yes,
+                        interactive: !yes && !json,
+                        learning: cfg.learning_enabled,
+                        json_events: json,
+                        quiet: false,
+                    };
+                    let mut agent = make_agent(dir, cfg, opts).await?;
+                    let task = agent.resume_task(&id, max_steps).await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&task)?);
+                    } else {
+                        println!("\n=== Result (task {}) ===", task.id);
+                        println!("status: {} | verified: {}", task.status, task.verified);
+                        if let Some(r) = &task.result {
+                            println!("{}", r);
+                        }
+                        if let Some(e) = &task.error {
+                            println!("note: {}", e);
+                        }
+                    }
+                }
+            }
+        }
+        Commands::Memory { cmd } => {
+            let store = Store::open(&config::db_path(dir))?;
+            match cmd {
+                MemoryCmd::Search { query, limit } => {
+                    let q = query.join(" ");
+                    let cfg = Config::load(dir)?;
+                    let st = Arc::new(Mutex::new(store));
+                    let r = memory::retrieve_hybrid(&st, &cfg, dir, &q, limit).await?;
+                    if r.episodic.is_empty() && r.semantic.is_empty() && r.skills.is_empty() {
+                        println!("no memories matched '{}'", q);
+                    }
+                    if !r.episodic.is_empty() {
+                        println!("Episodic ({}):", r.episodic.len());
+                        for e in &r.episodic {
+                            println!("  {}  {}  {}", e.id, e.created_at, truncate(&e.objective, 70));
+                            if !e.lessons.is_empty() {
+                                println!("      lessons: {}", truncate(&e.lessons, 160));
+                            }
+                        }
+                    }
+                    if !r.semantic.is_empty() {
+                        println!("Semantic ({}):", r.semantic.len());
+                        for f in &r.semantic {
+                            println!("  {}  [{:.2}] {}", f.id, f.confidence, truncate(&f.fact, 120));
+                        }
+                    }
+                    if !r.skills.is_empty() {
+                        println!("Skills ({}):", r.skills.len());
+                        for s in &r.skills {
+                            println!("  {}  v{}  uses={}  {}", s.skill.id, s.skill.current_version, s.skill.uses, truncate(&s.skill.description, 80));
+                        }
+                    }
+                }
+                MemoryCmd::List { limit } => {
+                    let eps = store.list_episodic(limit)?;
+                    let sems = store.list_semantic(limit)?;
+                    println!("Episodic ({}):", eps.len());
+                    for e in &eps {
+                        println!("  {}  {:<9} success={:<5} {}  {}", e.id, e.created_at, e.success, truncate(&e.objective, 60), truncate(&e.lessons, 80));
+                    }
+                    println!("Semantic ({}):", sems.len());
+                    for f in &sems {
+                        println!("  {}  [{:.2}] {}  ({})", f.id, f.confidence, truncate(&f.fact, 100), f.provenance);
+                    }
+                }
+                MemoryCmd::Add { kind, content } => {
+                    let text = content.join(" ");
+                    if text.trim().is_empty() {
+                        bail!("give memory content");
+                    }
+                    match kind.as_str() {
+                        "semantic" => {
+                            let subject = truncate(&text, 60);
+                            let id = store.add_semantic(&subject, &text, 0.9, "user", None)?;
+                            println!("added semantic memory {}", id);
+                        }
+                        "episodic" => {
+                            let id = store.add_episodic(None, &text, "", "manual", true, "")?;
+                            println!("added episodic memory {}", id);
+                        }
+                        other => bail!("unknown memory kind '{}' (use semantic or episodic)", other),
+                    }
+                    let cfg = Config::load(dir)?;
+                    let st = Arc::new(Mutex::new(Store::open(&config::db_path(dir))?));
+                    if let Ok(n) = evo::vectors::sync_index(&st, &cfg, dir).await {
+                        if n > 0 {
+                            println!("indexed {} record(s) for vector search", n);
+                        }
+                    }
+                }
+                MemoryCmd::Reindex => {
+                    let cfg = Config::load(dir)?;
+                    let st = Arc::new(Mutex::new(store));
+                    match evo::vectors::sync_index(&st, &cfg, dir).await {
+                        Ok(n) => {
+                            let total: i64 = st
+                                .lock()
+                                .map(|s| s.conn.query_row("SELECT COUNT(*) FROM embeddings", [], |r| r.get(0)).unwrap_or(0))
+                                .unwrap_or(0);
+                            println!("indexed {} new record(s); total vectors: {} (store: {})", n, total, cfg.vector_store);
+                        }
+                        Err(e) => bail!("vector indexing failed: {:#}", e),
+                    }
+                }
+            }
+        }
+        Commands::Skills { cmd } => {
+            let store = Store::open(&config::db_path(dir))?;
+            match cmd {
+                SkillsCmd::List => {
+                    let skills = store.list_skills()?;
+                    if skills.is_empty() {
+                        println!("no skills yet (skills are created from successful reusable tasks)");
+                    }
+                    for s in skills {
+                        println!(
+                            "{}  {:<10} v{:<3} uses={:<3} {}",
+                            s.id,
+                            s.status,
+                            s.current_version,
+                            s.uses,
+                            truncate(&s.description, 80)
+                        );
+                    }
+                }
+                SkillsCmd::Show { id } => {
+                    let s = store.get_skill(&id)?.ok_or_else(|| anyhow!("skill '{}' not found", id))?;
+                    println!("id: {} | status: {} | version: {} | uses: {}", s.id, s.status, s.current_version, s.uses);
+                    println!("path: {}", s.path);
+                    if let Some(t) = &s.test_result {
+                        println!("test: {}", t);
+                    }
+                    println!("\n{}", std::fs::read_to_string(Path::new(&s.path).join("SKILL.md")).unwrap_or_else(|e| format!("(cannot read SKILL.md: {})", e)));
+                }
+                SkillsCmd::Test { id } => {
+                    let s = store.get_skill(&id)?.ok_or_else(|| anyhow!("skill '{}' not found", id))?;
+                    match learning::validate_skill_dir(Path::new(&s.path)) {
+                        Ok(msg) => {
+                            store.set_skill_status(&id, "active", Some(&msg))?;
+                            println!("skill {} test {}: {}", id, msg, "-> active");
+                        }
+                        Err(e) => {
+                            store.set_skill_status(&id, "rejected", Some(&e.to_string()))?;
+                            println!("skill {} test FAILED: {} -> rejected", id, e);
+                        }
+                    }
+                }
+            }
+        }
+        Commands::Evolution { cmd } => {
+            let store = Store::open(&config::db_path(dir))?;
+            match cmd {
+                EvoCmd::List { limit } => {
+                    let props = store.list_proposals(limit)?;
+                    if props.is_empty() {
+                        println!("no evolution proposals yet");
+                    }
+                    for p in props {
+                        println!(
+                            "{}  L{} {:<9} {:<24} {}",
+                            p.id,
+                            p.level,
+                            p.kind,
+                            p.status,
+                            truncate(&p.title, 70)
+                        );
+                    }
+                }
+                EvoCmd::Show { id } => {
+                    let p = store.get_proposal(&id)?.ok_or_else(|| anyhow!("proposal '{}' not found", id))?;
+                    println!("id: {}", p.id);
+                    println!("level: {} | kind: {} | status: {}", p.level, p.kind, p.status);
+                    println!("title: {}", p.title);
+                    println!("rationale: {}", p.rationale);
+                    println!("task: {} | reflection: {}", p.task_id.unwrap_or_default(), p.reflection_id.unwrap_or_default());
+                    println!("payload: {}", p.payload);
+                    println!("evidence: {}", truncate(&p.evidence, 1200));
+                    if p.status == "pending_evaluation" {
+                        println!("\nNext: evo eval run --proposal {}   (benchmark gate)", p.id);
+                    }
+                }
+                EvoCmd::Approve { id } => {
+                    let p = store.get_proposal(&id)?.ok_or_else(|| anyhow!("proposal '{}' not found", id))?;
+                    match (p.level, p.status.as_str()) {
+                        (3, "pending_evaluation") | (3, "pending_human_approval") => {
+                            let v = learning::promote_strategy(&store, &p)?;
+                            println!("promoted strategy proposal {} as strategy version {}", p.id, v);
+                        }
+                        (4, "pending_human_approval") => {
+                            let v = store.add_version(Some(&p.id), 4, "runtime", &p.payload)?;
+                            store.set_proposal_status(&p.id, "approved")?;
+                            println!(
+                                "approved Level 4 runtime proposal {} (runtime version {}). Runtime source changes are never auto-applied; implement and review them manually.",
+                                p.id, v
+                            );
+                        }
+                        _ => bail!(
+                            "proposal {} (level {}, status '{}') cannot be approved in this state",
+                            p.id,
+                            p.level,
+                            p.status
+                        ),
+                    }
+                }
+                EvoCmd::Reject { id } => {
+                    let p = store.get_proposal(&id)?.ok_or_else(|| anyhow!("proposal '{}' not found", id))?;
+                    if !p.status.starts_with("pending") {
+                        bail!("proposal {} is '{}' and cannot be rejected", p.id, p.status);
+                    }
+                    store.set_proposal_status(&id, "rejected")?;
+                    println!("rejected proposal {}", id);
+                }
+                EvoCmd::Rollback { kind } => {
+                    let versions = store.list_versions(Some(&kind))?;
+                    let active: Vec<_> = versions.iter().filter(|v| v.active).collect();
+                    if active.is_empty() {
+                        bail!("no active version of kind '{}' to roll back", kind);
+                    }
+                    let cur_version = active[0].version;
+                    for v in &active {
+                        store.set_version_active(&v.id, false)?;
+                    }
+                    let prev = versions.iter().filter(|v| !v.active && v.version < cur_version).max_by_key(|v| v.version);
+                    match prev {
+                        Some(p) => {
+                            store.set_version_active(&p.id, true)?;
+                            println!("rolled back '{}' from version {} to version {}", kind, cur_version, p.version);
+                        }
+                        None => println!("deactivated '{}' version {}; no earlier version to activate", kind, cur_version),
+                    }
+                }
+            }
+        }
+        Commands::Eval { cmd } => {
+            let store = Store::open(&config::db_path(dir))?;
+            match cmd {
+                EvalCmd::Run { proposal, limit } => {
+                    let cfg = Config::load(dir)?;
+                    let opts = AgentOptions {
+                        auto_approve: true,
+                        interactive: false,
+                        learning: false,
+                        json_events: false,
+                        quiet: true,
+                    };
+                    let mut agent = make_agent(dir, cfg, opts).await?;
+                    let prop = match proposal.as_deref() {
+                        Some(id) => Some(store.get_proposal(id)?.ok_or_else(|| anyhow!("proposal '{}' not found", id))?),
+                        None => None,
+                    };
+                    println!("running benchmark suite (isolated workspaces under {})...", dir.join("eval").display());
+                    let rec = eval::run_suite(&mut agent, prop.as_ref(), limit).await?;
+                    println!("evaluation {}", rec.id);
+                    println!("  baseline score:  {:.2}", rec.baseline_score);
+                    println!("  candidate score: {:.2}", rec.candidate_score);
+                    println!("  regression rate: {:.2}", rec.regression_rate);
+                    println!("  passed: {}", rec.passed);
+                    println!("  metrics: {}", rec.metrics);
+                    if let Some(p) = prop {
+                        println!(
+                            "  proposal {} -> {}",
+                            p.id,
+                            if rec.passed { "promoted (strategy version active)" } else { "rejected" }
+                        );
+                    }
+                }
+                EvalCmd::List { limit } => {
+                    let evals = store.list_evaluations(limit)?;
+                    if evals.is_empty() {
+                        println!("no evaluations yet");
+                    }
+                    for e in evals {
+                        println!(
+                            "{}  {}  base={:.2} cand={:.2} reg={:.2} passed={}  {}",
+                            e.id,
+                            e.created_at,
+                            e.baseline_score,
+                            e.candidate_score,
+                            e.regression_rate,
+                            e.passed,
+                            truncate(&e.candidate, 60)
+                        );
+                    }
+                }
+            }
+        }
+        Commands::Status => {
+            let cfg = Config::load(dir)?;
+            let store = Store::open(&config::db_path(dir))?;
+            let count = |sql: &str| -> i64 { store.conn.query_row(sql, [], |r| r.get(0)).unwrap_or(0) };
+            println!("data dir: {}", std::fs::canonicalize(dir).map(|p| p.display().to_string()).unwrap_or_else(|_| format!("{} (not initialized; run `evo init`)", dir.display())));
+            println!("provider: {} | model: {}", cfg.provider, if cfg.model(&cfg.provider).is_empty() { "(auto)".into() } else { cfg.model(&cfg.provider) });
+            if cfg.provider == "openrouter" {
+                println!("openrouter mode: {} ({})", cfg.openrouter.model_mode, if cfg.openrouter.model_mode == "free" { "free models only" } else { "paid + free mixed pool" });
+            }
+            println!("tasks: {}", count("SELECT COUNT(*) FROM tasks"));
+            println!("episodic memories: {}", count("SELECT COUNT(*) FROM episodic_memories"));
+            println!("semantic memories: {}", count("SELECT COUNT(*) FROM semantic_memories"));
+            println!("skills: {} (active: {})", count("SELECT COUNT(*) FROM skills"), count("SELECT COUNT(*) FROM skills WHERE status='active'"));
+            println!("proposals: {} (pending: {})", count("SELECT COUNT(*) FROM evolution_proposals"), count("SELECT COUNT(*) FROM evolution_proposals WHERE status LIKE 'pending%'"));
+            println!("evaluations: {}", count("SELECT COUNT(*) FROM evaluations"));
+            println!("active strategy versions: {}", count("SELECT COUNT(*) FROM evolution_versions WHERE kind='strategy' AND active=1"));
+            println!(
+                "sandbox: {} | vector store: {} | embedding: {}",
+                cfg.sandbox,
+                cfg.vector_store,
+                if cfg.embedding_provider.trim().is_empty() { "local" } else { cfg.embedding_provider.as_str() }
+            );
+            println!(
+                "postgres mirror: {} | mcp servers: {} | schedules: {}",
+                if cfg.postgres_url.trim().is_empty() { "off" } else { "on" },
+                cfg.mcp_servers.iter().filter(|m| m.enabled).count(),
+                count("SELECT COUNT(*) FROM schedules")
+            );
+            println!("vectors indexed: {}", count("SELECT COUNT(*) FROM embeddings"));
+        }
+        Commands::Audit { limit } => {
+            let store = Store::open(&config::db_path(dir))?;
+            for (task, action, detail, allowed, at) in store.list_audit(limit)? {
+                println!("{}  {:<22} allowed={:<5} task={}  {}", at, action, allowed, task, truncate(&detail, 80));
+            }
+        }
+        Commands::Serve { port, host } => {
+            evo::server::serve(dir.to_path_buf(), port, host).await?;
+        }
+        Commands::Tool { name, args } => {
+            let cfg = Config::load(dir)?;
+            let ws = config::workspace_dir(dir);
+            std::fs::create_dir_all(&ws)?;
+            let parsed: serde_json::Value =
+                serde_json::from_str(&args).map_err(|e| anyhow!("invalid JSON arguments: {}", e))?;
+            let policy = tools::check_policy(&cfg, &name);
+            if !policy.allowed {
+                bail!("tool '{}' is disabled by policy: {}", name, policy.reason);
+            }
+            let ctx = tools::ToolContext {
+                workspace: ws,
+                timeout: std::time::Duration::from_secs(cfg.tool_timeout_seconds),
+                max_output_chars: 8000,
+                sandbox: tools::Sandbox::from_config(&cfg),
+                browser_timeout: std::time::Duration::from_secs(cfg.browser_timeout_seconds),
+            };
+            let r = tools::execute(&name, &parsed, &ctx).await;
+            println!("success: {}\n{}", r.success, r.output);
+            if !r.success {
+                bail!("tool '{}' failed", name);
+            }
+        }
+        Commands::Sandbox { cmd } => match cmd {
+            SandboxCmd::Test => {
+                let cfg = Config::load(dir)?;
+                let ws = config::workspace_dir(dir);
+                std::fs::create_dir_all(&ws)?;
+                let ctx = tools::ToolContext {
+                    workspace: ws,
+                    timeout: std::time::Duration::from_secs(cfg.tool_timeout_seconds),
+                    max_output_chars: 4000,
+                    sandbox: tools::Sandbox::from_config(&cfg),
+                    browser_timeout: std::time::Duration::from_secs(cfg.browser_timeout_seconds),
+                };
+                println!("sandbox mode: {}", cfg.sandbox);
+                let r1 = tools::execute("shell", &serde_json::json!({"command": "echo hello-from-sandbox"}), &ctx).await;
+                println!("shell: success={}\n{}", r1.success, r1.output);
+                let r2 = tools::execute(
+                    "python",
+                    &serde_json::json!({"code": "import os, sys; print('python', sys.version.split()[0], 'cwd', os.getcwd())"}),
+                    &ctx,
+                )
+                .await;
+                println!("python: success={}\n{}", r2.success, r2.output);
+                if !r1.success || !r2.success {
+                    bail!("sandbox test failed");
+                }
+                println!("sandbox test passed");
+            }
+        },
+        Commands::Mcp { cmd } => {
+            let mut cfg = Config::load(dir)?;
+            match cmd {
+                McpCmd::Add { name, command, args } => {
+                    if name.trim().is_empty() || command.trim().is_empty() {
+                        bail!("give a server name and a command");
+                    }
+                    cfg.mcp_servers.retain(|s| s.name != name);
+                    cfg.mcp_servers.push(config::McpServerConfig {
+                        name: name.clone(),
+                        command,
+                        args,
+                        env: std::collections::HashMap::new(),
+                        enabled: true,
+                    });
+                    cfg.save(dir)?;
+                    println!("added MCP server '{}' to {}", name, dir.join("config.toml").display());
+                    println!("check it with: evo mcp list");
+                }
+                McpCmd::Remove { name } => {
+                    let before = cfg.mcp_servers.len();
+                    cfg.mcp_servers.retain(|s| s.name != name);
+                    if cfg.mcp_servers.len() == before {
+                        bail!("MCP server '{}' not found", name);
+                    }
+                    cfg.save(dir)?;
+                    println!("removed MCP server '{}'", name);
+                }
+                McpCmd::List => {
+                    let mgr = evo::mcp::McpManager::connect_all(&cfg).await;
+                    if mgr.server_names().is_empty() {
+                        println!("no MCP servers connected. Add one with: evo mcp add <name> <command> [args...]");
+                    } else {
+                        println!("connected MCP servers: {}", mgr.server_names().join(", "));
+                    }
+                    if mgr.tool_list().is_empty() {
+                        println!("no MCP tools available");
+                    }
+                    for t in mgr.tool_list() {
+                        println!("{:<40} server={:<12} {}", t.full_name, t.server, truncate(&t.description, 80));
+                    }
+                    println!("MCP tool calls follow the normal approval policy (use --yes with run/chat to auto-approve).");
+                }
+                McpCmd::Call { tool, args } => {
+                    let mgr = evo::mcp::McpManager::connect_all(&cfg).await;
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(&args).map_err(|e| anyhow!("invalid JSON arguments: {}", e))?;
+                    let (out, ok) = mgr.call(&tool, parsed).await?;
+                    println!("success: {}\n{}", ok, out);
+                    if !ok {
+                        bail!("MCP tool reported an error");
+                    }
+                }
+            }
+        }
+        Commands::Schedule { cmd } => {
+            let store = Store::open(&config::db_path(dir))?;
+            let cfg = Config::load(dir)?;
+            match cmd {
+                ScheduleCmd::List => {
+                    let list = store.list_schedules()?;
+                    if list.is_empty() {
+                        println!("no schedules yet (add one with: evo schedule add --every 1h \"check the workspace\")");
+                    }
+                    for s in list {
+                        println!(
+                            "{}  {:<7} {:<8} {:<5} {:<14} spec={:<16} last={} next={}  {}",
+                            s.id,
+                            if s.enabled { "enabled" } else { "paused" },
+                            s.kind,
+                            if s.auto_approve { "auto" } else { "ask" },
+                            s.name,
+                            s.spec,
+                            s.last_run.clone().unwrap_or_else(|| "-".into()),
+                            s.next_run.clone().unwrap_or_else(|| "-".into()),
+                            truncate(&s.objective, 50)
+                        );
+                    }
+                }
+                ScheduleCmd::Add { name, every, cron, yes, objective } => {
+                    let objective = objective.join(" ");
+                    if objective.trim().is_empty() {
+                        bail!("give an objective, e.g. evo schedule add --every 1h \"tidy the workspace\"");
+                    }
+                    let (kind, spec) = match (every, cron) {
+                        (Some(e), None) => ("interval", e),
+                        (None, Some(c)) => ("cron", c),
+                        _ => bail!("give exactly one of --every <interval> or --cron \"<5-field cron>\""),
+                    };
+                    let now = Local::now();
+                    let next = sched::compute_next(kind, &spec, now)?
+                        .ok_or_else(|| anyhow!("no next run time for this cron expression"))?;
+                    let name = name.unwrap_or_else(|| truncate(&objective, 50));
+                    let rec = store.add_schedule(&name, &objective, kind, &spec, yes, Some(&next.to_rfc3339()))?;
+                    println!("added schedule {} ({})", rec.id, rec.name);
+                    println!("  kind: {} | spec: {} | auto_approve: {}", rec.kind, rec.spec, rec.auto_approve);
+                    println!("  next run: {}", next.to_rfc3339());
+                    println!("schedules run while `evo serve` or `evo schedule start` is running");
+                }
+                ScheduleCmd::Remove { id } => {
+                    if store.delete_schedule(&id)? {
+                        println!("removed schedule {}", id);
+                    } else {
+                        bail!("schedule '{}' not found", id);
+                    }
+                }
+                ScheduleCmd::Enable { id } => {
+                    let s = store.get_schedule(&id)?.ok_or_else(|| anyhow!("schedule '{}' not found", id))?;
+                    store.set_schedule_enabled(&id, true)?;
+                    if let Ok(Some(next)) = sched::compute_next(&s.kind, &s.spec, Local::now()) {
+                        store.record_schedule_run(&id, s.last_run.as_deref().unwrap_or(""), Some(&next.to_rfc3339()))?;
+                    }
+                    println!("enabled schedule {}", id);
+                }
+                ScheduleCmd::Disable { id } => {
+                    store.set_schedule_enabled(&id, false)?;
+                    println!("disabled schedule {}", id);
+                }
+                ScheduleCmd::Run { id } => {
+                    let s = store.get_schedule(&id)?.ok_or_else(|| anyhow!("schedule '{}' not found", id))?;
+                    let opts = AgentOptions {
+                        auto_approve: s.auto_approve,
+                        interactive: false,
+                        learning: cfg.learning_enabled,
+                        json_events: false,
+                        quiet: false,
+                    };
+                    let mut agent = make_agent(dir, cfg, opts).await?;
+                    let task = agent
+                        .run_task(&s.objective, RunOptions { session_id: Some(format!("sched:{}", s.id)), max_steps: None })
+                        .await?;
+                    println!("schedule {} ran task {} -> status {}, verified {}", s.id, task.id, task.status, task.verified);
+                    if let Some(r) = task.result {
+                        println!("{}", r);
+                    }
+                }
+                ScheduleCmd::Start => {
+                    println!("scheduler running (Ctrl+C to stop). next due times:");
+                    for s in store.list_schedules()? {
+                        println!("  {} next={}", s.id, s.next_run.clone().unwrap_or_else(|| "-".into()));
+                    }
+                    let store = Arc::new(Mutex::new(store));
+                    sched::run_loop(dir.to_path_buf(), cfg, store, None).await;
+                }
+            }
+        }
+        Commands::Db { cmd } => match cmd {
+            DbCmd::Sync => {
+                let cfg = Config::load(dir)?;
+                if cfg.postgres_url.trim().is_empty() {
+                    bail!("set postgres_url first: evo config set postgres_url postgres://user:pass@localhost:5432/evo");
+                }
+                let store = Arc::new(Mutex::new(Store::open(&config::db_path(dir))?));
+                let url = cfg.postgres_url.clone();
+                let rep = tokio::task::spawn_blocking(move || {
+                    let g = store.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+                    evo::pg::sync_from_store(&g, &url)
+                })
+                .await
+                .map_err(|e| anyhow!("sync task failed: {}", e))??;
+                println!("synced {} rows from {} tables to PostgreSQL (table evo_records)", rep.rows, rep.tables);
+            }
+        },
+    }
+    Ok(())
+}
+
+fn show_task(store: &Store, id: &str) -> Result<()> {
+    let t = store.get_task(id)?.ok_or_else(|| anyhow!("task '{}' not found", id))?;
+    println!("task: {}", t.id);
+    println!("session: {}", t.session_id);
+    println!("objective: {}", t.objective);
+    println!("status: {} | verified: {} | learning: {}", t.status, t.verified, t.learning_status);
+    println!("steps: {}/{} | created: {} | updated: {}", t.current_step, t.max_steps, t.created_at, t.updated_at);
+    if let Some(e) = &t.error {
+        println!("error/note: {}", e);
+    }
+    if let Some(r) = &t.result {
+        println!("\nresult:\n{}", truncate(r, 2000));
+    }
+    let steps = store.list_steps(id)?;
+    if !steps.is_empty() {
+        println!("\nplan:");
+        for s in steps {
+            println!("  {}. [{}] {}", s.idx + 1, s.status, s.description);
+        }
+    }
+    let calls = store.list_tool_calls(id)?;
+    if !calls.is_empty() {
+        println!("\ntool calls:");
+        for c in calls {
+            println!("  {:<10} success={:<5} {}ms  args={}", c.tool, c.success, c.duration_ms, truncate(&c.arguments, 80));
+        }
+    }
+    if let Some(r) = store.get_reflection_by_task(id)? {
+        println!("\nreflection:");
+        println!("  success={} verified={} reusable={}", r.success, r.verified, r.reusable_experience);
+        for o in &r.observations {
+            println!("  observation: {}", o);
+        }
+        for f in &r.failure_patterns {
+            println!("  failure: {}", f);
+        }
+        for c in &r.improvement_candidates {
+            println!("  candidate: {}", c);
+        }
+        for f in &r.semantic_facts {
+            println!("  fact: {}", f);
+        }
+    }
+    let all = store.list_proposals(200)?;
+    let mine: Vec<_> = all.into_iter().filter(|p| p.task_id.as_deref() == Some(id)).collect();
+    if !mine.is_empty() {
+        println!("\nproposals:");
+        for p in mine {
+            println!("  {} L{} {:<9} {:<24} {}", p.id, p.level, p.kind, p.status, p.title);
+        }
+    }
+    Ok(())
+}

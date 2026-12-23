@@ -1,0 +1,417 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EVO Dashboard</title>
+<style>
+  :root { --bg:#0f1216; --panel:#171c22; --line:#2a323c; --text:#e6e9ee; --muted:#93a0af; --accent:#4aa8ff; --ok:#3ecf8e; --warn:#f0b429; --bad:#ef5b5b; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; background:var(--bg); color:var(--text); font-size:14px; }
+  header { display:flex; flex-wrap:wrap; gap:12px; align-items:center; justify-content:space-between; padding:12px 18px; border-bottom:1px solid var(--line); background:var(--panel); position:sticky; top:0; z-index:5; }
+  h1 { font-size:16px; margin:0; letter-spacing:.5px; }
+  .pill { padding:2px 8px; border-radius:99px; border:1px solid var(--line); color:var(--muted); font-size:12px; }
+  .pill.on { color:var(--ok); border-color:var(--ok); }
+  .pill.off { color:var(--bad); border-color:var(--bad); }
+  nav { display:flex; flex-wrap:wrap; gap:6px; padding:10px 18px; border-bottom:1px solid var(--line); background:#12171d; position:sticky; top:53px; z-index:4; }
+  nav button { background:transparent; color:var(--muted); border:1px solid transparent; padding:6px 12px; border-radius:6px; cursor:pointer; font-size:13px; }
+  nav button:hover { color:var(--text); }
+  nav button.active { color:var(--text); background:var(--panel); border-color:var(--line); }
+  main { padding:18px; max-width:1180px; }
+  .tab { display:none; }
+  .tab.active { display:block; }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:14px; margin-bottom:14px; }
+  .row { display:flex; flex-wrap:wrap; gap:10px; align-items:center; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(150px,1fr)); gap:10px; }
+  .stat { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:10px 12px; }
+  .stat b { display:block; font-size:20px; margin-top:2px; }
+  .stat span { color:var(--muted); font-size:12px; }
+  input, textarea, select { background:#0f1419; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:7px 9px; font:inherit; }
+  textarea { width:100%; min-height:70px; resize:vertical; }
+  button.btn { background:var(--accent); color:#08111c; border:none; border-radius:6px; padding:7px 13px; font-weight:600; cursor:pointer; }
+  button.btn.ghost { background:transparent; color:var(--text); border:1px solid var(--line); font-weight:500; }
+  button.btn.small { padding:3px 9px; font-size:12px; }
+  button.btn.danger { background:transparent; color:var(--bad); border:1px solid var(--bad); }
+  table { width:100%; border-collapse:collapse; }
+  th, td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--line); vertical-align:top; font-size:13px; }
+  th { color:var(--muted); font-weight:500; font-size:12px; }
+  tbody tr:hover { background:#1b222a; cursor:pointer; }
+  code, pre { font-family: ui-monospace, Consolas, monospace; font-size:12px; }
+  pre { background:#0c1014; border:1px solid var(--line); border-radius:6px; padding:10px; overflow:auto; max-height:420px; white-space:pre-wrap; word-break:break-word; }
+  .muted { color:var(--muted); }
+  .tag { display:inline-block; padding:1px 7px; border-radius:4px; font-size:11px; border:1px solid var(--line); }
+  .tag.active, .tag.completed, .tag.approved, .tag.promoted { color:var(--ok); border-color:var(--ok); }
+  .tag.failed, .tag.rejected, .tag.cancelled { color:var(--bad); border-color:var(--bad); }
+  .tag.running, .tag.paused, .tag.pending, .tag.pending_evaluation, .tag.pending_human_approval { color:var(--warn); border-color:var(--warn); }
+  #events { font-family:ui-monospace, Consolas, monospace; font-size:12px; white-space:pre-wrap; max-height:520px; overflow:auto; }
+  .msg { margin-top:8px; font-size:13px; }
+  .msg.err { color:var(--bad); }
+  .msg.ok { color:var(--ok); }
+  label.chk { display:flex; gap:6px; align-items:center; color:var(--muted); }
+  .grow { flex:1; min-width:200px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="row"><h1>EVO</h1><span class="pill" id="ws-pill">events: connecting</span><span class="pill" id="provider-pill">provider: ?</span><span class="pill" id="mode-pill">mode: ?</span></div>
+  <div class="row"><span class="muted" id="data-dir"></span><button class="btn ghost small" onclick="loadAll()">refresh</button></div>
+</header>
+<nav id="nav">
+  <button data-tab="overview" class="active">Overview</button>
+  <button data-tab="tasks">Tasks</button>
+  <button data-tab="memory">Memory</button>
+  <button data-tab="skills">Skills</button>
+  <button data-tab="evolution">Evolution</button>
+  <button data-tab="evals">Evaluations</button>
+  <button data-tab="schedules">Schedules</button>
+  <button data-tab="audit">Audit</button>
+  <button data-tab="events">Activity</button>
+</nav>
+<main>
+  <section class="tab active" id="tab-overview">
+    <div class="grid" id="stats"></div>
+    <div class="panel" style="margin-top:14px">
+      <b>Quick run</b>
+      <p class="muted">Start a task in the background. Events appear on the Activity tab.</p>
+      <textarea id="quick-objective" placeholder="Objective, e.g. list files and write summary.md"></textarea>
+      <div class="row" style="margin-top:8px">
+        <label class="chk"><input type="checkbox" id="quick-yes"> auto-approve tools</label>
+        <button class="btn" onclick="submitTask('quick-objective','quick-yes')">Run task</button>
+        <span id="quick-msg" class="msg"></span>
+      </div>
+    </div>
+  </section>
+
+  <section class="tab" id="tab-tasks">
+    <div class="panel">
+      <b>New task</b>
+      <textarea id="task-objective" placeholder="Objective for the agent"></textarea>
+      <div class="row" style="margin-top:8px">
+        <label class="chk"><input type="checkbox" id="task-yes"> auto-approve tools</label>
+        <label class="chk"><input type="checkbox" id="task-learn" checked> run learning loop</label>
+        <label class="chk">max steps <input id="task-steps" type="number" min="1" max="200" style="width:70px"></label>
+        <button class="btn" onclick="submitTask('task-objective','task-yes','task-learn','task-steps')">Run task</button>
+        <span id="task-msg" class="msg"></span>
+      </div>
+    </div>
+    <div class="panel">
+      <b>Tasks</b>
+      <div id="tasks-list" class="muted">loading...</div>
+    </div>
+    <div class="panel" id="task-detail-panel" style="display:none">
+      <div class="row" style="justify-content:space-between"><b id="detail-title">Task</b><button class="btn ghost small" onclick="document.getElementById('task-detail-panel').style.display='none'">close</button></div>
+      <div id="task-detail"></div>
+    </div>
+  </section>
+
+  <section class="tab" id="tab-memory">
+    <div class="panel">
+      <b>Search memory</b>
+      <div class="row" style="margin-top:8px">
+        <input class="grow" id="mem-q" placeholder="Search keywords or meaning (hybrid keyword + vector search)">
+        <button class="btn" onclick="loadMemory()">Search</button>
+      </div>
+      <div id="mem-results" style="margin-top:10px"></div>
+    </div>
+    <div class="panel">
+      <b>Add memory</b>
+      <div class="row" style="margin-top:8px">
+        <select id="mem-kind"><option value="semantic">semantic fact</option><option value="episodic">episodic note</option></select>
+        <input class="grow" id="mem-content" placeholder="Text to remember">
+        <button class="btn" onclick="addMemory()">Add</button>
+      </div>
+      <div id="mem-msg" class="msg"></div>
+    </div>
+  </section>
+
+  <section class="tab" id="tab-skills">
+    <div class="panel"><b>Skills</b><div id="skills-list" class="muted" style="margin-top:8px">loading...</div><div id="skills-msg" class="msg"></div></div>
+  </section>
+
+  <section class="tab" id="tab-evolution">
+    <div class="panel"><b>Evolution proposals</b><div id="evo-list" class="muted" style="margin-top:8px">loading...</div><div id="evo-msg" class="msg"></div></div>
+  </section>
+
+  <section class="tab" id="tab-evals">
+    <div class="panel">
+      <b>Benchmark</b>
+      <p class="muted">Runs the built-in 3-task suite in isolated workspaces. A strategy proposal can be promoted or rejected by the result.</p>
+      <div class="row">
+        <input class="grow" id="eval-proposal" placeholder="Optional proposal id (for example prop_...)">
+        <button class="btn" onclick="runEval()">Run benchmark</button>
+        <span id="eval-msg" class="msg"></span>
+      </div>
+    </div>
+    <div class="panel"><b>Evaluations</b><div id="evals-list" class="muted" style="margin-top:8px">loading...</div></div>
+  </section>
+
+  <section class="tab" id="tab-schedules">
+    <div class="panel">
+      <b>New schedule</b>
+      <div class="row" style="margin-top:8px">
+        <input id="sch-name" placeholder="Name" style="width:160px">
+        <select id="sch-kind"><option value="interval">every (30m, 2h, 1d)</option><option value="cron">cron (0 9 * * *)</option></select>
+        <input id="sch-spec" placeholder="30m or 0 9 * * *" style="width:160px">
+        <label class="chk"><input type="checkbox" id="sch-yes"> auto-approve tools</label>
+      </div>
+      <textarea id="sch-objective" placeholder="Objective for the scheduled task" style="margin-top:8px"></textarea>
+      <div class="row" style="margin-top:8px"><button class="btn" onclick="addSchedule()">Add schedule</button><span id="sch-msg" class="msg"></span></div>
+    </div>
+    <div class="panel"><b>Schedules</b><div id="schedules-list" class="muted" style="margin-top:8px">loading...</div></div>
+  </section>
+
+  <section class="tab" id="tab-audit">
+    <div class="panel"><b>Tool audit log</b><div id="audit-list" class="muted" style="margin-top:8px">loading...</div></div>
+  </section>
+
+  <section class="tab" id="tab-events">
+    <div class="panel"><div class="row" style="justify-content:space-between"><b>Live events</b><button class="btn ghost small" onclick="document.getElementById('events').textContent=''">clear</button></div><div id="events" class="muted" style="margin-top:8px">(waiting for events)</div></div>
+  </section>
+</main>
+<script>
+const token = new URLSearchParams(location.search).get('token') || '';
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+async function api(path, opts = {}) {
+  const headers = {'Content-Type': 'application/json'};
+  if (token) headers['x-evo-token'] = token;
+  const res = await fetch(path, {method: opts.method || 'GET', headers, body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined});
+  const text = await res.text();
+  let data = {};
+  try { data = text ? JSON.parse(text) : {}; } catch (e) { data = {raw: text}; }
+  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+  return data;
+}
+function msg(id, text, ok) { const el = $(id); if (!el) return; el.textContent = text; el.className = 'msg ' + (ok ? 'ok' : 'err'); }
+function tag(status) { return '<span class="tag ' + esc(status) + '">' + esc(status) + '</span>'; }
+function fmt(s) { return s ? esc(String(s).replace('T', ' ').slice(0, 19)) : ''; }
+function short(s, n) { s = String(s ?? ''); return esc(s.length > n ? s.slice(0, n) + '...' : s); }
+
+// ---- tabs ----
+const loaders = {};
+document.querySelectorAll('#nav button').forEach(b => b.addEventListener('click', () => {
+  document.querySelectorAll('#nav button').forEach(x => x.classList.remove('active'));
+  document.querySelectorAll('.tab').forEach(x => x.classList.remove('active'));
+  b.classList.add('active');
+  $('tab-' + b.dataset.tab).classList.add('active');
+  if (loaders[b.dataset.tab]) loaders[b.dataset.tab]();
+}));
+
+// ---- status / overview ----
+async function loadStatus() {
+  try {
+    const s = await api('/api/status');
+    $('provider-pill').textContent = 'provider: ' + s.provider + (s.model ? ' / ' + s.model : '');
+    $('mode-pill').textContent = 'openrouter: ' + s.openrouter_mode + ' | sandbox: ' + s.sandbox + ' | vectors: ' + s.vector_store;
+    $('data-dir').textContent = s.data_dir;
+    const stats = [
+      ['tasks', s.tasks], ['tasks running', s.tasks_running], ['episodic memories', s.episodic],
+      ['semantic memories', s.semantic], ['vectors', s.embeddings], ['skills', s.skills + ' (' + s.skills_active + ' active)'],
+      ['pending proposals', s.proposals_pending], ['schedules', s.schedules],
+      ['mcp servers', s.mcp_servers], ['postgres mirror', s.postgres_mirror ? 'on' : 'off'],
+      ['embedding', s.embedding_provider]
+    ];
+    $('stats').innerHTML = stats.map(([k, v]) => '<div class="stat"><span>' + esc(k) + '</span><b>' + esc(v) + '</b></div>').join('');
+  } catch (e) { $('provider-pill').textContent = 'error: ' + e.message; }
+}
+loaders.overview = loadStatus;
+
+// ---- tasks ----
+async function submitTask(objectiveId, yesId, learnId, stepsId) {
+  const objective = $(objectiveId).value.trim();
+  const msgId = objectiveId === 'quick-objective' ? 'quick-msg' : 'task-msg';
+  if (!objective) { msg(msgId, 'write an objective first', false); return; }
+  const body = {objective};
+  if (yesId) body.auto_approve = $(yesId).checked;
+  if (learnId) body.learning = $(learnId).checked;
+  if (stepsId && $(stepsId).value) body.max_steps = parseInt($(stepsId).value, 10);
+  try {
+    const r = await api('/api/tasks', {method: 'POST', body});
+    msg(msgId, 'task ' + r.task_id + ' queued', true);
+    if ($(learnId) && !$(learnId).checked) body.learning = false;
+    $(objectiveId).value = '';
+    loadTasks();
+    showTask(r.task_id);
+  } catch (e) { msg(msgId, e.message, false); }
+}
+async function loadTasks() {
+  try {
+    const r = await api('/api/tasks?limit=40');
+    if (!r.tasks.length) { $('tasks-list').textContent = 'no tasks yet'; return; }
+    $('tasks-list').innerHTML = '<table><thead><tr><th>id</th><th>status</th><th>verified</th><th>learning</th><th>created</th><th>objective</th><th></th></tr></thead><tbody>' +
+      r.tasks.map(t => '<tr onclick="showTask(\'' + esc(t.id) + '\')"><td><code>' + esc(t.id) + '</code></td><td>' + tag(t.status) + '</td><td>' + (t.verified ? 'yes' : 'no') + '</td><td>' + esc(t.learning_status) + '</td><td>' + fmt(t.created_at) + '</td><td>' + short(t.objective, 70) + '</td><td>' + taskButtons(t) + '</td></tr>').join('') + '</tbody></table>';
+  } catch (e) { $('tasks-list').textContent = 'error: ' + e.message; }
+}
+function taskButtons(t) {
+  let b = '';
+  if (t.status === 'running' || t.status === 'pending') b += '<button class="btn ghost small" onclick="event.stopPropagation();pauseTask(\'' + esc(t.id) + '\')">pause</button> ';
+  if (t.status === 'paused') b += '<button class="btn ghost small" onclick="event.stopPropagation();resumeTask(\'' + esc(t.id) + '\')">resume</button> ';
+  if (t.status !== 'completed' && t.status !== 'cancelled') b += '<button class="btn danger small" onclick="event.stopPropagation();cancelTask(\'' + esc(t.id) + '\')">cancel</button>';
+  return b;
+}
+async function pauseTask(id) { try { await api('/api/tasks/' + id + '/pause', {method: 'POST', body: {}}); loadTasks(); } catch (e) { alert(e.message); } }
+async function cancelTask(id) { try { await api('/api/tasks/' + id + '/cancel', {method: 'POST', body: {}}); loadTasks(); } catch (e) { alert(e.message); } }
+async function resumeTask(id) { try { await api('/api/tasks/' + id + '/resume', {method: 'POST', body: {auto_approve: true}}); loadTasks(); showTask(id); } catch (e) { alert(e.message); } }
+async function showTask(id) {
+  try {
+    const r = await api('/api/tasks/' + id);
+    const t = r.task;
+    $('task-detail-panel').style.display = 'block';
+    $('detail-title').textContent = 'Task ' + t.id;
+    let h = '<p><span class="muted">objective:</span> ' + esc(t.objective) + '</p>';
+    h += '<p>status ' + tag(t.status) + ' &nbsp; verified <b>' + (t.verified ? 'yes' : 'no') + '</b> &nbsp; learning ' + esc(t.learning_status) + ' &nbsp; steps ' + t.current_step + '/' + t.max_steps + '</p>';
+    if (t.error) h += '<p class="msg err">' + esc(t.error) + '</p>';
+    if (t.result) h += '<pre>' + esc(t.result) + '</pre>';
+    h += '<div class="row" style="margin-bottom:8px">' + taskButtons(t) + '</div>';
+    if (r.steps.length) h += '<b>Plan</b><table><tbody>' + r.steps.map(s => '<tr><td>' + (s.idx + 1) + '.</td><td>' + tag(s.status) + '</td><td>' + esc(s.description) + '</td></tr>').join('') + '</tbody></table>';
+    if (r.tool_calls.length) h += '<b>Tool calls</b><table><thead><tr><th>tool</th><th>ok</th><th>ms</th><th>args</th><th>result</th></tr></thead><tbody>' + r.tool_calls.map(c => '<tr><td><code>' + esc(c.tool) + '</code></td><td>' + (c.success ? 'yes' : 'no') + '</td><td>' + c.duration_ms + '</td><td>' + short(c.arguments, 60) + '</td><td>' + short(c.result, 120) + '</td></tr>').join('') + '</tbody></table>';
+    if (r.reflection) h += '<b>Reflection</b><pre>' + esc(JSON.stringify(r.reflection, null, 2)) + '</pre>';
+    if (r.proposals.length) h += '<b>Proposals</b><pre>' + esc(JSON.stringify(r.proposals.map(p => ({id: p.id, level: p.level, kind: p.kind, status: p.status, title: p.title})), null, 2)) + '</pre>';
+    $('task-detail').innerHTML = h;
+  } catch (e) { alert(e.message); }
+}
+loaders.tasks = loadTasks;
+
+// ---- memory ----
+async function loadMemory() {
+  try {
+    const q = $('mem-q').value.trim();
+    const r = await api('/api/memory?limit=8' + (q ? '&q=' + encodeURIComponent(q) : ''));
+    let h = '';
+    if (r.episodic.length) h += '<b>Episodic</b><table><tbody>' + r.episodic.map(e => '<tr><td><code>' + esc(e.id) + '</code></td><td>' + short(e.objective, 80) + '</td><td>' + short(e.lessons, 80) + '</td></tr>').join('') + '</tbody></table>';
+    if (r.semantic.length) h += '<b>Semantic</b><table><tbody>' + r.semantic.map(f => '<tr><td><code>' + esc(f.id) + '</code></td><td>[' + Number(f.confidence).toFixed(2) + ']</td><td>' + esc(f.fact) + '</td></tr>').join('') + '</tbody></table>';
+    if (r.skills && r.skills.length) h += '<b>Skills matched</b><table><tbody>' + r.skills.map(s => '<tr><td><code>' + esc(s.skill.id) + '</code></td><td>' + esc(s.skill.description) + '</td></tr>').join('') + '</tbody></table>';
+    $('mem-results').innerHTML = h || '<span class="muted">nothing matched</span>';
+  } catch (e) { $('mem-results').textContent = 'error: ' + e.message; }
+}
+async function addMemory() {
+  const content = $('mem-content').value.trim();
+  if (!content) { msg('mem-msg', 'write some text first', false); return; }
+  try {
+    const r = await api('/api/memory', {method: 'POST', body: {kind: $('mem-kind').value, content}});
+    msg('mem-msg', 'saved ' + r.kind + ' memory ' + r.id, true);
+    $('mem-content').value = '';
+    loadMemory();
+  } catch (e) { msg('mem-msg', e.message, false); }
+}
+loaders.memory = loadMemory;
+
+// ---- skills ----
+async function loadSkills() {
+  try {
+    const r = await api('/api/skills');
+    if (!r.skills.length) { $('skills-list').textContent = 'no skills yet'; return; }
+    $('skills-list').innerHTML = '<table><thead><tr><th>id</th><th>status</th><th>version</th><th>uses</th><th>description</th><th></th></tr></thead><tbody>' +
+      r.skills.map(s => '<tr><td><code>' + esc(s.id) + '</code></td><td>' + tag(s.status) + '</td><td>v' + s.current_version + '</td><td>' + s.uses + '</td><td>' + short(s.description, 80) + '</td><td><button class="btn ghost small" onclick="testSkill(\'' + esc(s.id) + '\')">validate / promote</button></td></tr>').join('') + '</tbody></table>';
+  } catch (e) { $('skills-list').textContent = 'error: ' + e.message; }
+}
+async function testSkill(id) {
+  try { const r = await api('/api/skills/' + id + '/test', {method: 'POST', body: {}}); msg('skills-msg', id + ': ' + r.status + ' - ' + r.message, r.status === 'active'); loadSkills(); }
+  catch (e) { msg('skills-msg', e.message, false); }
+}
+loaders.skills = loadSkills;
+
+// ---- evolution ----
+async function loadEvolution() {
+  try {
+    const r = await api('/api/evolution');
+    if (!r.proposals.length) { $('evo-list').textContent = 'no proposals yet'; return; }
+    $('evo-list').innerHTML = '<table><thead><tr><th>id</th><th>level</th><th>kind</th><th>status</th><th>title</th><th></th></tr></thead><tbody>' +
+      r.proposals.map(p => '<tr><td><code>' + esc(p.id) + '</code></td><td>L' + p.level + '</td><td>' + esc(p.kind) + '</td><td>' + tag(p.status) + '</td><td>' + short(p.title, 70) + '</td><td>' +
+        (p.status.startsWith('pending') ? '<button class="btn ghost small" onclick="approveProposal(\'' + esc(p.id) + '\')">approve</button> <button class="btn danger small" onclick="rejectProposal(\'' + esc(p.id) + '\')">reject</button>' : '') + '</td></tr>').join('') + '</tbody></table>';
+  } catch (e) { $('evo-list').textContent = 'error: ' + e.message; }
+}
+async function approveProposal(id) { try { const r = await api('/api/evolution/' + id + '/approve', {method: 'POST', body: {}}); msg('evo-msg', 'approved ' + id + (r.note ? ' - ' + r.note : ''), true); loadEvolution(); } catch (e) { msg('evo-msg', e.message, false); } }
+async function rejectProposal(id) { try { await api('/api/evolution/' + id + '/reject', {method: 'POST', body: {}}); msg('evo-msg', 'rejected ' + id, true); loadEvolution(); } catch (e) { msg('evo-msg', e.message, false); } }
+loaders.evolution = loadEvolution;
+
+// ---- evaluations ----
+async function loadEvals() {
+  try {
+    const r = await api('/api/evaluations?limit=20');
+    if (!r.evaluations.length) { $('evals-list').textContent = 'no evaluations yet'; return; }
+    $('evals-list').innerHTML = '<table><thead><tr><th>id</th><th>created</th><th>baseline</th><th>candidate</th><th>regression</th><th>passed</th><th>candidate source</th></tr></thead><tbody>' +
+      r.evaluations.map(e => '<tr><td><code>' + esc(e.id) + '</code></td><td>' + fmt(e.created_at) + '</td><td>' + Number(e.baseline_score).toFixed(2) + '</td><td>' + Number(e.candidate_score).toFixed(2) + '</td><td>' + Number(e.regression_rate).toFixed(2) + '</td><td>' + (e.passed ? 'yes' : 'no') + '</td><td>' + short(e.candidate, 50) + '</td></tr>').join('') + '</tbody></table>';
+  } catch (e) { $('evals-list').textContent = 'error: ' + e.message; }
+}
+async function runEval() {
+  const proposal = $('eval-proposal').value.trim();
+  try { await api('/api/eval/run', {method: 'POST', body: proposal ? {proposal} : {}}); msg('eval-msg', 'benchmark started; result appears on the activity feed', true); }
+  catch (e) { msg('eval-msg', e.message, false); }
+}
+loaders.evals = loadEvals;
+
+// ---- schedules ----
+async function loadSchedules() {
+  try {
+    const r = await api('/api/schedules');
+    if (!r.schedules.length) { $('schedules-list').textContent = 'no schedules yet'; return; }
+    $('schedules-list').innerHTML = '<table><thead><tr><th>id</th><th>name</th><th>kind</th><th>spec</th><th>enabled</th><th>auto-approve</th><th>last run</th><th>next run</th><th></th></tr></thead><tbody>' +
+      r.schedules.map(s => '<tr><td><code>' + esc(s.id) + '</code></td><td>' + esc(s.name) + '<br><span class="muted">' + short(s.objective, 50) + '</span></td><td>' + esc(s.kind) + '</td><td><code>' + esc(s.spec) + '</code></td><td>' + (s.enabled ? 'yes' : 'no') + '</td><td>' + (s.auto_approve ? 'yes' : 'no') + '</td><td>' + fmt(s.last_run) + '</td><td>' + fmt(s.next_run) + '</td><td><button class="btn ghost small" onclick="toggleSchedule(\'' + esc(s.id) + '\')">' + (s.enabled ? 'disable' : 'enable') + '</button> <button class="btn danger small" onclick="deleteSchedule(\'' + esc(s.id) + '\')">delete</button></td></tr>').join('') + '</tbody></table>';
+  } catch (e) { $('schedules-list').textContent = 'error: ' + e.message; }
+}
+async function addSchedule() {
+  try {
+    const body = {name: $('sch-name').value.trim(), objective: $('sch-objective').value.trim(), kind: $('sch-kind').value, spec: $('sch-spec').value.trim(), auto_approve: $('sch-yes').checked};
+    if (!body.objective) { msg('sch-msg', 'write an objective first', false); return; }
+    const r = await api('/api/schedules', {method: 'POST', body});
+    msg('sch-msg', 'added ' + r.schedule.id + '; next run ' + r.schedule.next_run, true);
+    $('sch-objective').value = '';
+    loadSchedules();
+  } catch (e) { msg('sch-msg', e.message, false); }
+}
+async function toggleSchedule(id) { try { await api('/api/schedules/' + id + '/toggle', {method: 'POST', body: {}}); loadSchedules(); } catch (e) { alert(e.message); } }
+async function deleteSchedule(id) { try { await api('/api/schedules/' + id + '/delete', {method: 'POST', body: {}}); loadSchedules(); } catch (e) { alert(e.message); } }
+loaders.schedules = loadSchedules;
+
+// ---- audit ----
+async function loadAudit() {
+  try {
+    const r = await api('/api/audit?limit=80');
+    if (!r.audit.length) { $('audit-list').textContent = 'audit log is empty'; return; }
+    $('audit-list').innerHTML = '<table><thead><tr><th>time</th><th>action</th><th>allowed</th><th>task</th><th>detail</th></tr></thead><tbody>' +
+      r.audit.map(a => '<tr><td>' + fmt(a.created_at) + '</td><td><code>' + esc(a.action) + '</code></td><td>' + (a.allowed ? 'yes' : 'no') + '</td><td><code>' + esc(a.task_id) + '</code></td><td>' + short(a.detail, 90) + '</td></tr>').join('') + '</tbody></table>';
+  } catch (e) { $('audit-list').textContent = 'error: ' + e.message; }
+}
+loaders.audit = loadAudit;
+
+// ---- websocket events ----
+let wsRetry = null;
+function connectWs() {
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  const url = proto + '://' + location.host + '/ws' + (token ? '?token=' + encodeURIComponent(token) : '');
+  let ws;
+  try { ws = new WebSocket(url); } catch (e) { scheduleWs(); return; }
+  ws.onopen = () => { $('ws-pill').textContent = 'events: live'; $('ws-pill').className = 'pill on'; };
+  ws.onclose = () => { $('ws-pill').textContent = 'events: offline'; $('ws-pill').className = 'pill off'; scheduleWs(); };
+  ws.onerror = () => { try { ws.close(); } catch (e) {} };
+  ws.onmessage = ev => {
+    const box = $('events');
+    if (box.textContent === '(waiting for events)') box.textContent = '';
+    let line = ev.data;
+    try { const v = JSON.parse(ev.data); line = fmt(v.ts) + '  ' + v.event + '  ' + JSON.stringify(Object.assign({}, v, {event: undefined, ts: undefined})); } catch (e) {}
+    box.textContent += line + '\n';
+    box.scrollTop = box.scrollHeight;
+    const maxLines = 400;
+    const lines = box.textContent.split('\n');
+    if (lines.length > maxLines) box.textContent = lines.slice(lines.length - maxLines).join('\n');
+    const active = document.querySelector('#nav button.active');
+    if (active && active.dataset.tab === 'tasks') loadTasks();
+    if (active && active.dataset.tab === 'overview') loadStatus();
+    if (active && active.dataset.tab === 'evals' && line.includes('eval.')) loadEvals();
+    if (active && active.dataset.tab === 'evolution' && line.includes('evolution.')) loadEvolution();
+  };
+}
+function scheduleWs() { if (wsRetry) return; wsRetry = setTimeout(() => { wsRetry = null; connectWs(); }, 3000); }
+
+function loadAll() {
+  loadStatus();
+  const active = document.querySelector('#nav button.active');
+  if (active && loaders[active.dataset.tab]) loaders[active.dataset.tab]();
+}
+connectWs();
+loadStatus();
+setInterval(() => { const active = document.querySelector('#nav button.active'); if (active && (active.dataset.tab === 'tasks' || active.dataset.tab === 'overview')) loadStatus(); }, 7000);
+</script>
+</body>
+</html>
