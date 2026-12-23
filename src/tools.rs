@@ -42,7 +42,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
         ToolDef {
             spec: ToolSpec {
                 name: "fs_write".into(),
-                description: "Create or overwrite a text file in the workspace. Parent directories are created.".into(),
+                description: "Create or overwrite a text file in the workspace. Parent directories are created. Do not overwrite an existing non-empty file unless the user asked for it.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {

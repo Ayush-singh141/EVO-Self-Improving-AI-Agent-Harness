@@ -471,7 +471,7 @@ impl Agent {
     fn build_system_prompt(&self, memory_text: &str) -> String {
         let mut prompt = format!(
             "You are EVO, an autonomous agent runtime. You complete the user's objective step by step using the available tools.\n\
-Rules:\n\- Work inside the workspace with workspace-relative paths. Workspace root: {}\n\
+Rules: - Work inside the workspace with workspace-relative paths. Workspace root: {}
 - Use tools to inspect and change the world. Do not claim work you did not do.\n\
 - Do not overwrite an existing non-empty file unless the user asked for it. Create a new file for new output.\n\
 - The shell tool runs one allowlisted command (cargo, git read-only, python, pip, pytest, ollama, node, ls, cat, grep and a few more). Put arguments with spaces in quotes. It rejects unquoted pipes, redirects and chaining. If a shell command is rejected, do not retry the same shape: use the python tool instead.\n\
