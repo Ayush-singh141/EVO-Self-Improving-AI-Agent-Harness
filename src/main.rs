@@ -545,9 +545,11 @@ async fn run(cli: Cli, dir: &Path) -> Result<()> {
                 let (models, mode) = route_parts(&cfg, agent.router.as_ref());
                 ui::header(&cfg.provider, &mode, &models);
             }
-            let task = agent
+            let task_res = agent
                 .run_task(&objective, RunOptions { session_id: args.session, max_steps: args.max_steps })
-                .await?;
+                .await;
+            evo::browser::shutdown().await;
+            let task = task_res?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&task)?);
             } else {
@@ -646,6 +648,7 @@ async fn run(cli: Cli, dir: &Path) -> Result<()> {
                     }
                 }
             }
+            evo::browser::shutdown().await;
         }
         Commands::Tasks { cmd } => {
             let store = Store::open(&config::db_path(dir))?;
@@ -687,7 +690,9 @@ async fn run(cli: Cli, dir: &Path) -> Result<()> {
                         quiet: false,
                     };
                     let mut agent = make_agent(dir, cfg, opts).await?;
-                    let task = agent.resume_task(&id, max_steps).await?;
+                    let task_res = agent.resume_task(&id, max_steps).await;
+                    evo::browser::shutdown().await;
+                    let task = task_res?;
                     if json {
                         println!("{}", serde_json::to_string_pretty(&task)?);
                     } else {
@@ -934,7 +939,9 @@ async fn run(cli: Cli, dir: &Path) -> Result<()> {
                         None => None,
                     };
                     println!("running benchmark suite (isolated workspaces under {})...", dir.join("eval").display());
-                    let rec = eval::run_suite(&mut agent, prop.as_ref(), limit).await?;
+                    let rec_res = eval::run_suite(&mut agent, prop.as_ref(), limit).await;
+                    evo::browser::shutdown().await;
+                    let rec = rec_res?;
                     println!("evaluation {}", rec.id);
                     println!("  baseline score:  {:.2}", rec.baseline_score);
                     println!("  candidate score: {:.2}", rec.candidate_score);
@@ -1026,6 +1033,7 @@ async fn run(cli: Cli, dir: &Path) -> Result<()> {
                 browser_timeout: std::time::Duration::from_secs(cfg.browser_timeout_seconds),
             };
             let r = tools::execute(&name, &parsed, &ctx).await;
+            evo::browser::shutdown().await;
             println!("success: {}\n{}", r.success, r.output);
             if !r.success {
                 bail!("tool '{}' failed", name);

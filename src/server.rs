@@ -352,6 +352,7 @@ async fn run_task_bg(st: AppState, task_id: String, auto_approve: bool, learning
     } else {
         agent.run_existing(&task_id).await
     };
+    crate::browser::shutdown().await;
     if let Err(e) = res {
         let msg = crate::providers::truncate(&e.to_string(), 1000);
         if let Ok(s) = st.store.lock() {
@@ -574,7 +575,9 @@ async fn api_eval_start(State(st): State<AppState>, Json(body): Json<Value>) -> 
             let _ = st2.events.send(json!({"event": "eval.failed", "error": "proposal not found"}));
             return;
         }
-        match eval::run_suite(&mut agent, prop.as_ref(), limit).await {
+        let suite_res = eval::run_suite(&mut agent, prop.as_ref(), limit).await;
+        crate::browser::shutdown().await;
+        match suite_res {
             Ok(rec) => {
                 let _ = st2.events.send(json!({"event": "eval.completed", "evaluation": rec}));
             }

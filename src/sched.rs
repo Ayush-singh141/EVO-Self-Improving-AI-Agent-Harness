@@ -194,6 +194,7 @@ pub async fn due_and_run(dir: &Path, cfg: &Config, store: &Arc<Mutex<Store>>, ev
                             RunOptions { session_id: Some(format!("sched:{}", sid)), max_steps: None },
                         )
                         .await;
+                    crate::browser::shutdown().await;
                     if let Some(tx) = &ev {
                         let evt = match &res {
                             Ok(t) => serde_json::json!({"event":"schedule.completed","schedule_id":sid,"task_id":t.id,"status":t.status}),
