@@ -147,12 +147,12 @@ pub async fn read_response(resp: reqwest::Response) -> Result<Value> {
     if !status.is_success() {
         let code = status.as_u16();
         let retryable = code == 408 || code == 429 || status.is_server_error();
-        return Err(ProviderError {
-            message: format!("HTTP {}: {}", code, truncate(&text, 600)),
-            retryable,
-            status: Some(code),
+        let mut message = format!("HTTP {}: {}", code, truncate(&text, 600));
+        let lower = text.to_lowercase();
+        if code == 429 && (lower.contains("free-models-per-day") || lower.contains("free model") || lower.contains("quota")) {
+            message.push_str("\nHint: the free daily quota is used up. Wait for the reset, or add credits and run: evo config set openrouter.mode default");
         }
-        .into());
+        return Err(ProviderError { message, retryable, status: Some(code) }.into());
     }
     serde_json::from_str(&text)
         .map_err(|e| anyhow::anyhow!("invalid JSON response from provider: {} (body: {})", e, truncate(&text, 300)))

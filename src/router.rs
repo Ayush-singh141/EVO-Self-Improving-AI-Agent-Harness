@@ -238,7 +238,11 @@ impl Router {
                 }
             }
         }
-        bail!("all model calls failed:\n{}", errors.join("\n"))
+        let mut msg = format!("all model calls failed:\n{}", errors.join("\n"));
+        if errors.iter().any(|e| e.contains("free daily quota") || e.contains("free-models-per-day")) {
+            msg.push_str("\nHint: the free daily quota is used up. Wait for the reset, or add credits and run: evo config set openrouter.mode default");
+        }
+        bail!("{}", msg)
     }
 
     /// Convenience: single text completion without tools.

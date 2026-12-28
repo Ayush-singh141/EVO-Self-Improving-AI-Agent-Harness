@@ -835,6 +835,8 @@ async fn run(cli: Cli, dir: &Path) -> Result<()> {
         }
         Commands::Tasks { cmd } => {
             let store = Store::open(&config::db_path(dir))?;
+            // Recover tasks whose process died while they were running.
+            let _ = store.mark_stale_tasks(10);
             match cmd {
                 TasksCmd::List { limit } => {
                     let tasks = store.list_tasks(limit)?;
@@ -999,16 +1001,18 @@ async fn run(cli: Cli, dir: &Path) -> Result<()> {
                 }
                 SkillsCmd::Show { id } => {
                     let s = store.get_skill(&id)?.ok_or_else(|| anyhow!("skill '{}' not found", id))?;
+                    let spath = config::skill_path(dir, &s.path);
                     println!("id: {} | status: {} | version: {} | uses: {}", s.id, s.status, s.current_version, s.uses);
-                    println!("path: {}", s.path);
+                    println!("path: {}", spath.display());
                     if let Some(t) = &s.test_result {
                         println!("test: {}", t);
                     }
-                    println!("\n{}", std::fs::read_to_string(Path::new(&s.path).join("SKILL.md")).unwrap_or_else(|e| format!("(cannot read SKILL.md: {})", e)));
+                    println!("\n{}", std::fs::read_to_string(spath.join("SKILL.md")).unwrap_or_else(|e| format!("(cannot read SKILL.md: {})", e)));
                 }
                 SkillsCmd::Test { id } => {
                     let s = store.get_skill(&id)?.ok_or_else(|| anyhow!("skill '{}' not found", id))?;
-                    match learning::validate_skill_dir(Path::new(&s.path)) {
+                    let spath = config::skill_path(dir, &s.path);
+                    match learning::validate_skill_dir(&spath) {
                         Ok(msg) => {
                             store.set_skill_status(&id, "active", Some(&msg))?;
                             println!("skill {} test {}: {}", id, msg, "-> active");
@@ -1057,8 +1061,10 @@ async fn run(cli: Cli, dir: &Path) -> Result<()> {
                     let p = store.get_proposal(&id)?.ok_or_else(|| anyhow!("proposal '{}' not found", id))?;
                     match (p.level, p.status.as_str()) {
                         (3, "pending_evaluation") | (3, "pending_human_approval") => {
-                            let v = learning::promote_strategy(&store, &p)?;
-                            println!("promoted strategy proposal {} as strategy version {}", p.id, v);
+                            bail!(
+                                "proposal {} is a Level 3 strategy and needs a benchmark gate. Run: evo eval run --proposal {}",
+                                p.id, p.id
+                            );
                         }
                         (4, "pending_human_approval") => {
                             let v = store.add_version(Some(&p.id), 4, "runtime", &p.payload)?;
@@ -1085,23 +1091,8 @@ async fn run(cli: Cli, dir: &Path) -> Result<()> {
                     println!("rejected proposal {}", id);
                 }
                 EvoCmd::Rollback { kind } => {
-                    let versions = store.list_versions(Some(&kind))?;
-                    let active: Vec<_> = versions.iter().filter(|v| v.active).collect();
-                    if active.is_empty() {
-                        bail!("no active version of kind '{}' to roll back", kind);
-                    }
-                    let cur_version = active[0].version;
-                    for v in &active {
-                        store.set_version_active(&v.id, false)?;
-                    }
-                    let prev = versions.iter().filter(|v| !v.active && v.version < cur_version).max_by_key(|v| v.version);
-                    match prev {
-                        Some(p) => {
-                            store.set_version_active(&p.id, true)?;
-                            println!("rolled back '{}' from version {} to version {}", kind, cur_version, p.version);
-                        }
-                        None => println!("deactivated '{}' version {}; no earlier version to activate", kind, cur_version),
-                    }
+                    let msg = store.rollback_kind(&kind)?;
+                    println!("{}", msg);
                 }
             }
         }
@@ -1132,12 +1123,23 @@ async fn run(cli: Cli, dir: &Path) -> Result<()> {
                     println!("  regression rate: {:.2}", rec.regression_rate);
                     println!("  passed: {}", rec.passed);
                     println!("  metrics: {}", rec.metrics);
+                    let full_suite = serde_json::from_str::<serde_json::Value>(&rec.metrics)
+                        .ok()
+                        .and_then(|v| v.get("full_suite").and_then(|x| x.as_bool()))
+                        .unwrap_or(false);
+                    if !full_suite {
+                        println!("  note: partial suite (--limit). A proposal is promoted or rejected only on the full suite.");
+                    }
                     if let Some(p) = prop {
-                        println!(
-                            "  proposal {} -> {}",
-                            p.id,
-                            if rec.passed { "promoted (strategy version active)" } else { "rejected" }
-                        );
+                        if full_suite {
+                            println!(
+                                "  proposal {} -> {}",
+                                p.id,
+                                if rec.passed { "promoted (strategy version active)" } else { "rejected" }
+                            );
+                        } else {
+                            println!("  proposal {} -> pending (partial suite)", p.id);
+                        }
                     }
                 }
                 EvalCmd::List { limit } => {

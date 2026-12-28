@@ -86,7 +86,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
         ToolDef {
             spec: ToolSpec {
                 name: "shell".into(),
-                description: "Run a restricted command from an allowlist (cargo, git read-only subcommands, python, pip, pytest, ollama, uv, node, npm, make, rustc, ls, cat, head, tail, wc, grep, rg, find, echo, pwd, which, uname, where, dir) in the workspace. Put arguments with spaces in quotes. Unquoted pipes, redirects and chaining are rejected. If a command is rejected, do not retry it: use the python tool instead.".into(),
+                description: "Run a restricted command from an allowlist (cargo, git read-only subcommands, pip, pytest, ollama, uv, node, npm, make, rustc, ls, cat, head, tail, wc, grep, rg, find, echo, pwd, which, uname, where, dir) in the workspace. Put arguments with spaces in quotes. Unquoted pipes, redirects and chaining are rejected. Python is not run through this tool: use the python tool instead.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {"command": {"type": "string", "description": "Command line to run"}},
@@ -560,6 +560,71 @@ impl ToolResult {
     }
 }
 
+/// Preamble for Python snippets in the local (non-Docker) sandbox. It installs a
+/// Python audit hook that blocks file writes outside the workspace, reads outside
+/// the workspace or the Python installation, and process/network/ctypes escapes.
+const PY_LOCAL_GUARD: &str = r#"
+import os, sys
+_WS = os.path.realpath(os.getcwd())
+_ALLOW = [_WS]
+for _p in [sys.prefix, sys.base_prefix, sys.exec_prefix] + list(sys.path):
+    if _p:
+        try:
+            _ALLOW.append(os.path.realpath(_p))
+        except Exception:
+            pass
+_ALLOW = tuple(sorted(set(_ALLOW)))
+def _evo_norm(p):
+    try:
+        if isinstance(p, bytes):
+            p = p.decode('utf-8', 'replace')
+        return os.path.realpath(os.fspath(p))
+    except Exception:
+        return None
+def _evo_under(rp, roots):
+    for a in roots:
+        if rp == a or rp.startswith(a + os.sep) or rp.startswith(a + '/'):
+            return True
+    return False
+def _evo_hook(event, args):
+    if event == 'open':
+        path = args[0]
+        if isinstance(path, int):
+            return
+        rp = _evo_norm(path)
+        if rp is None:
+            raise PermissionError('EVO local sandbox: blocked file access')
+        mode = str(args[1] or '') if len(args) > 1 else ''
+        flags = args[2] if len(args) > 2 else 0
+        try:
+            writing = any(c in mode for c in 'wax+') or (isinstance(flags, int) and bool(flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC)))
+        except Exception:
+            writing = True
+        if writing:
+            if not _evo_under(rp, (_WS,)):
+                raise PermissionError('EVO local sandbox: write outside the workspace is blocked: ' + rp)
+        elif not _evo_under(rp, _ALLOW):
+            raise PermissionError('EVO local sandbox: read outside the workspace is blocked: ' + rp)
+        return
+    if event in ('os.listdir', 'os.scandir'):
+        for a in args:
+            if isinstance(a, (str, bytes, os.PathLike)):
+                rp = _evo_norm(a)
+                if rp is None or not _evo_under(rp, _ALLOW):
+                    raise PermissionError('EVO local sandbox: listing outside the workspace is blocked: ' + str(a))
+        return
+    if event in ('os.chdir', 'os.mkdir', 'os.rmdir', 'os.remove', 'os.rename', 'os.link', 'os.symlink', 'os.chmod', 'os.chown', 'os.truncate', 'os.utime', 'shutil.copyfile', 'shutil.rmtree', 'shutil.move'):
+        for a in args:
+            if isinstance(a, (str, bytes, os.PathLike)):
+                rp = _evo_norm(a)
+                if rp is None or not _evo_under(rp, (_WS,)):
+                    raise PermissionError('EVO local sandbox: file operation outside the workspace is blocked: ' + event)
+        return
+    if event == 'os.system' or event.startswith('os.exec') or event.startswith('os.spawn') or event.startswith('os.posix_spawn') or event.startswith('subprocess.') or event.startswith('ctypes.') or event.startswith('socket.') or event in ('pty.spawn', 'webbrowser.open'):
+        raise PermissionError('EVO local sandbox: blocked operation: ' + event)
+sys.addaudithook(_evo_hook)
+"#;
+
 fn arg_str(args: &Value, key: &str) -> Option<String> {
     args.get(key).and_then(|v| v.as_str()).map(|s| s.to_string())
 }
@@ -845,9 +910,12 @@ fn shell_validate(command: &str) -> Result<Vec<String>> {
     let base = parts[0].to_lowercase();
     let base = base.strip_suffix(".exe").unwrap_or(&base).to_string();
     let allowed = [
-        "cargo", "git", "python", "python3", "py", "pip", "pip3", "pytest", "ollama", "uv", "node", "npm", "make", "rustc",
+        "cargo", "git", "pip", "pip3", "pytest", "ollama", "uv", "node", "npm", "make", "rustc",
         "ls", "cat", "head", "tail", "wc", "grep", "rg", "find", "echo", "pwd", "which", "uname", "where", "dir",
     ];
+    if matches!(base.as_str(), "python" | "python3" | "py") {
+        bail!("use the python tool for Python code; the shell tool does not run Python");
+    }
     if !allowed.contains(&base.as_str()) {
         bail!("command '{}' is not in the allowlist", parts[0]);
     }
@@ -1051,7 +1119,8 @@ pub async fn execute(name: &str, args: &Value, ctx: &ToolContext) -> ToolResult 
             if let Err(e) = std::fs::create_dir_all(&tmp_dir) {
                 return ToolResult::fail(format!("cannot create temp dir: {}", e));
             }
-            let script = tmp_dir.join(format!("{}.py", crate::db::new_id("snippet")));
+            let snippet_id = crate::db::new_id("snippet");
+            let script = tmp_dir.join(format!("{}.py", snippet_id));
             if let Err(e) = std::fs::write(&script, code) {
                 return ToolResult::fail(format!("cannot write script: {}", e));
             }
@@ -1069,17 +1138,32 @@ pub async fn execute(name: &str, args: &Value, ctx: &ToolContext) -> ToolResult 
                     Err(e) => ToolResult::fail(format!("python sandbox error: {}", e)),
                 };
             }
+            // Local sandbox: run the snippet behind an audit hook that blocks file
+            // access outside the workspace and blocks process/network/ctypes escapes.
+            let runner = tmp_dir.join(format!("{}_runner.py", snippet_id));
+            let script_lit = serde_json::to_string(&script_arg).unwrap_or_else(|_| "''".to_string());
+            let runner_code = format!(
+                "import sys, runpy\n{}\nsys.argv = [{}]\nrunpy.run_path({}, run_name='__main__')\n",
+                PY_LOCAL_GUARD, script_lit, script_lit
+            );
+            if let Err(e) = std::fs::write(&runner, &runner_code) {
+                let _ = std::fs::remove_file(&script);
+                return ToolResult::fail(format!("cannot write python guard: {}", e));
+            }
+            let runner_arg = runner.to_string_lossy().to_string();
             let mut last_err = String::new();
             for prog in ["python", "python3", "py"] {
-                match run_cmd(prog, &[script_arg.clone()], &ctx.workspace, timeout, max).await {
+                match run_cmd(prog, &[runner_arg.clone()], &ctx.workspace, timeout, max).await {
                     Ok(r) => {
                         let _ = std::fs::remove_file(&script);
+                        let _ = std::fs::remove_file(&runner);
                         return r;
                     }
                     Err(e) => last_err = e.to_string(),
                 }
             }
             let _ = std::fs::remove_file(&script);
+            let _ = std::fs::remove_file(&runner);
             ToolResult::fail(format!("no python interpreter available: {}", last_err))
         }
         "http_get" => {

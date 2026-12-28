@@ -68,6 +68,9 @@ pub async fn serve(dir: PathBuf, port: u16, host: String) -> Result<()> {
     std::fs::create_dir_all(config::workspace_dir(&dir))?;
     std::fs::create_dir_all(config::skills_dir(&dir))?;
     let store = Arc::new(Mutex::new(Store::open(&config::db_path(&dir))?));
+    if let Ok(s) = store.lock() {
+        let _ = s.mark_stale_tasks(10);
+    }
     let (events, _) = broadcast::channel::<Value>(1024);
     let state = AppState {
         dir: dir.clone(),
@@ -444,7 +447,8 @@ async fn api_skill_test(State(st): State<AppState>, AxPath(id): AxPath<String>) 
         Ok(None) => return fail(StatusCode::NOT_FOUND, format!("skill '{}' not found", id)),
         Err(e) => return db_err(e),
     };
-    match learning::validate_skill_dir(std::path::Path::new(&skill.path)) {
+    let spath = config::skill_path(&st.dir, &skill.path);
+    match learning::validate_skill_dir(&spath) {
         Ok(msg) => {
             if let Err(e) = store.set_skill_status(&id, "active", Some(&msg)) {
                 return db_err(e);
@@ -481,10 +485,13 @@ async fn api_evolution_approve(State(st): State<AppState>, AxPath(id): AxPath<St
         Err(e) => return db_err(e),
     };
     match (p.level, p.status.as_str()) {
-        (3, "pending_evaluation") | (3, "pending_human_approval") => match learning::promote_strategy(&store, &p) {
-            Ok(v) => Json(json!({"id": id, "status": "approved", "version": v})).into_response(),
-            Err(e) => db_err(e),
-        },
+        (3, "pending_evaluation") | (3, "pending_human_approval") => fail(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "proposal {} is a Level 3 strategy and needs a benchmark gate. Run: evo eval run --proposal {}",
+                p.id, p.id
+            ),
+        ),
         (4, "pending_human_approval") => {
             let res = store.add_version(Some(&p.id), 4, "runtime", &p.payload).and_then(|v| {
                 store.set_proposal_status(&p.id, "approved")?;

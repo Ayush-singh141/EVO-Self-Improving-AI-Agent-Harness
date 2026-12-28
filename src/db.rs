@@ -183,6 +183,56 @@ fn bool_from_i64(v: i64) -> bool {
     v != 0
 }
 
+/// Minimum number of query terms that must match for a memory or skill hit.
+/// One-word queries need one hit; longer queries need a real share of the terms.
+fn required_hits(term_count: usize) -> usize {
+    if term_count <= 1 {
+        1
+    } else if term_count == 2 {
+        2
+    } else {
+        (((term_count as f64) * 0.34).ceil() as usize).max(2)
+    }
+}
+
+fn token_set(s: &str) -> std::collections::HashSet<String> {
+    const STOP: &[&str] = &[
+        "the", "and", "for", "with", "that", "this", "into", "from", "then", "than", "are",
+        "was", "were", "you", "your", "its", "has", "have", "had", "not", "but", "all", "can",
+        "will", "should", "would", "could", "use", "using", "create", "write", "read", "make",
+        "file", "files", "named", "contains", "content", "verify", "check", "only", "exactly",
+        "objective", "please", "each", "about", "after", "before", "also", "them", "they",
+    ];
+    s.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 3 && !STOP.contains(w))
+        .map(|w| w.to_string())
+        .collect()
+}
+
+fn similar_text(a: &str, b: &str) -> bool {
+    let ta = token_set(a);
+    let tb = token_set(b);
+    if ta.is_empty() || tb.is_empty() {
+        return false;
+    }
+    let inter = ta.intersection(&tb).count();
+    if inter < 3 {
+        return false;
+    }
+    let jaccard = inter as f64 / ta.union(&tb).count() as f64;
+    let overlap = inter as f64 / ta.len().min(tb.len()) as f64;
+    jaccard >= 0.4 || overlap >= 0.5
+}
+
+pub fn payload_skill_id(payload: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(payload)
+        .ok()?
+        .get("skill_id")?
+        .as_str()
+        .map(|s| s.to_string())
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Store> {
         if let Some(parent) = path.parent() {
@@ -616,22 +666,41 @@ CREATE TABLE IF NOT EXISTS schedules (
         if terms.is_empty() {
             return self.list_semantic(limit);
         }
-        let mut clauses = Vec::new();
-        let mut args: Vec<String> = Vec::new();
-        for (i, t) in terms.iter().enumerate() {
-            clauses.push(format!("(lower(subject) LIKE ?{0} OR lower(fact) LIKE ?{0})", i + 1));
-            args.push(format!("%{}%", t.to_lowercase()));
+        let mut stmt = self.conn.prepare("SELECT * FROM semantic_memories ORDER BY confidence DESC, created_at DESC LIMIT 500")?;
+        let all = stmt.query_map([], Self::row_semantic)?.collect::<std::result::Result<Vec<_>, _>>()?;
+        let lower: Vec<String> = terms.iter().map(|t| t.to_lowercase()).collect();
+        let needed = required_hits(lower.len());
+        let mut out = Vec::new();
+        for f in all {
+            let hay = format!("{} {}", f.subject, f.fact).to_lowercase();
+            let hits = lower.iter().filter(|t| hay.contains(t.as_str())).count();
+            if hits >= needed {
+                out.push(f);
+                if out.len() as i64 >= limit {
+                    break;
+                }
+            }
         }
-        let sql = format!(
-            "SELECT * FROM semantic_memories WHERE {} ORDER BY confidence DESC, created_at DESC LIMIT {}",
-            clauses.join(" OR "),
-            limit
-        );
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(args.iter()), Self::row_semantic)?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(rows)
+        Ok(out)
+    }
+
+    /// Keep memory bounded: drop old low-confidence semantic facts and retire low-use skills
+    /// beyond the given caps. User-added facts are never removed by the cap.
+    pub fn prune_memory(&self, max_semantic: i64, max_skills: i64) -> Result<()> {
+        let cutoff = (chrono::Utc::now() - chrono::Duration::days(90)).to_rfc3339();
+        self.conn.execute(
+            "DELETE FROM semantic_memories WHERE lower(COALESCE(provenance,'')) NOT LIKE 'user%' AND confidence < 0.7 AND created_at < ?1",
+            params![cutoff],
+        )?;
+        self.conn.execute(
+            "DELETE FROM semantic_memories WHERE lower(COALESCE(provenance,'')) NOT LIKE 'user%' AND id NOT IN (SELECT id FROM semantic_memories ORDER BY created_at DESC LIMIT ?1)",
+            params![max_semantic],
+        )?;
+        self.conn.execute(
+            "UPDATE skills SET status='retired', updated_at=?1 WHERE status='active' AND uses=0 AND id IN (SELECT id FROM skills WHERE status='active' AND uses=0 ORDER BY updated_at DESC LIMIT -1 OFFSET ?2)",
+            params![now(), max_skills],
+        )?;
+        Ok(())
     }
 
     // ---------- skills ----------
@@ -678,19 +747,86 @@ CREATE TABLE IF NOT EXISTS schedules (
     }
 
     pub fn search_skills(&self, terms: &[String], limit: i64) -> Result<Vec<SkillRecord>> {
-        let mut stmt = self.conn.prepare("SELECT * FROM skills WHERE status='active' ORDER BY uses DESC, updated_at DESC LIMIT ?1")?;
-        let all = stmt.query_map(params![limit * 4], Self::row_skill)?.collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut stmt = self.conn.prepare("SELECT * FROM skills WHERE status='active' ORDER BY uses DESC, updated_at DESC LIMIT 200")?;
+        let all = stmt.query_map([], Self::row_skill)?.collect::<std::result::Result<Vec<_>, _>>()?;
+        let lower: Vec<String> = terms.iter().map(|t| t.to_lowercase()).collect();
+        let needed = required_hits(lower.len());
         let mut out: Vec<SkillRecord> = Vec::new();
         for s in all {
-            let hay = format!("{} {} {}", s.name, s.description, s.path).to_lowercase();
-            if terms.is_empty() || terms.iter().any(|t| hay.contains(&t.to_lowercase())) {
-                out.push(s);
+            let hay = format!("{} {}", s.name, s.description).to_lowercase();
+            let hits = lower.iter().filter(|t| hay.contains(t.as_str())).count();
+            if !lower.is_empty() && hits < needed {
+                continue;
             }
+            // Do not return a near-duplicate of a skill already chosen.
+            if out.iter().any(|o| similar_text(&s.description, &o.description)) {
+                continue;
+            }
+            out.push(s);
             if out.len() as i64 >= limit {
                 break;
             }
         }
         Ok(out)
+    }
+
+    /// Find an existing active/candidate skill whose description is very close to the new one.
+    pub fn find_similar_skill(&self, description: &str) -> Result<Option<SkillRecord>> {
+        let mut stmt = self.conn.prepare("SELECT * FROM skills WHERE status IN ('active','candidate') ORDER BY updated_at DESC LIMIT 200")?;
+        let all = stmt.query_map([], Self::row_skill)?.collect::<std::result::Result<Vec<_>, _>>()?;
+        let target = token_set(description);
+        if target.is_empty() {
+            return Ok(None);
+        }
+        let mut best: Option<(f64, SkillRecord)> = None;
+        for s in all {
+            let other = token_set(&s.description);
+            if other.is_empty() {
+                continue;
+            }
+            let inter = target.intersection(&other).count();
+            if inter < 2 {
+                continue;
+            }
+            let jaccard = inter as f64 / target.union(&other).count() as f64;
+            let overlap = inter as f64 / target.len().min(other.len()) as f64;
+            if jaccard >= 0.4 || (inter >= 3 && overlap >= 0.5) {
+                let score = jaccard.max(overlap);
+                if best.as_ref().map(|b| score > b.0).unwrap_or(true) {
+                    best = Some((score, s));
+                }
+            }
+        }
+        Ok(best.map(|b| b.1))
+    }
+
+    /// Update the recorded version/status of a skill (used by rollback).
+    pub fn set_skill_version(&self, skill_id: &str, version: i64, status: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE skills SET current_version=?2, status=?3, updated_at=?4 WHERE id=?1",
+            params![skill_id, version, status, now()],
+        )?;
+        Ok(())
+    }
+
+    /// True when the proposal has at least one passed evaluation on record.
+    pub fn has_passed_evaluation(&self, proposal_id: &str) -> Result<bool> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM evaluations WHERE proposal_id=?1 AND passed=1",
+            params![proposal_id],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Mark tasks left in 'running' by a dead process as paused so they can be resumed.
+    pub fn mark_stale_tasks(&self, stale_minutes: i64) -> Result<usize> {
+        let cutoff = (chrono::Utc::now() - chrono::Duration::minutes(stale_minutes.max(1))).to_rfc3339();
+        let n = self.conn.execute(
+            "UPDATE tasks SET status='paused', error='process stopped while running; resume with evo tasks resume <id>', updated_at=?1 WHERE status='running' AND updated_at < ?2",
+            params![now(), cutoff],
+        )?;
+        Ok(n)
     }
 
     pub fn set_skill_status(&self, id: &str, status: &str, test_result: Option<&str>) -> Result<()> {
@@ -862,6 +998,20 @@ CREATE TABLE IF NOT EXISTS schedules (
         let version = max.unwrap_or(0) + 1;
         if kind == "strategy" {
             self.conn.execute("UPDATE evolution_versions SET active=0 WHERE kind='strategy'", [])?;
+        } else if kind == "skill" {
+            // Deactivate the previous active version of the same skill.
+            if let Some(sid) = payload_skill_id(payload) {
+                let rows: Vec<(String, String)> = {
+                    let mut stmt = self.conn.prepare("SELECT id, payload FROM evolution_versions WHERE kind='skill' AND active=1")?;
+                    let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                    mapped.collect::<std::result::Result<Vec<_>, _>>()?
+                };
+                for (vid, vp) in rows {
+                    if payload_skill_id(&vp).as_deref() == Some(sid.as_str()) {
+                        self.set_version_active(&vid, false)?;
+                    }
+                }
+            }
         }
         self.conn.execute(
             "INSERT INTO evolution_versions (id, proposal_id, level, kind, version, payload, active, created_at) VALUES (?1,?2,?3,?4,?5,?6,1,?7)",
@@ -902,6 +1052,72 @@ CREATE TABLE IF NOT EXISTS schedules (
             params![id, active as i64],
         )?;
         Ok(())
+    }
+
+    /// Roll back one kind of version. Strategies restore the previous strategy version.
+    /// Skills restore the previous version of each affected skill and sync the skills table.
+    pub fn rollback_kind(&self, kind: &str) -> Result<String> {
+        let versions = self.list_versions(Some(kind))?;
+        let active: Vec<_> = versions.iter().filter(|v| v.active).collect();
+        if active.is_empty() {
+            return Err(anyhow::anyhow!("no active version of kind '{}' to roll back", kind));
+        }
+        if kind == "skill" {
+            let mut restored: Vec<String> = Vec::new();
+            let mut removed: Vec<String> = Vec::new();
+            let mut handled: Vec<String> = Vec::new();
+            for v in &active {
+                let sid = payload_skill_id(&v.payload).unwrap_or_else(|| v.id.clone());
+                if handled.contains(&sid) {
+                    continue;
+                }
+                handled.push(sid.clone());
+                let cur_version = v.version;
+                self.set_version_active(&v.id, false)?;
+                let prev = versions
+                    .iter()
+                    .filter(|x| {
+                        !x.active
+                            && x.version < cur_version
+                            && payload_skill_id(&x.payload).as_deref() == Some(sid.as_str())
+                    })
+                    .max_by_key(|x| x.version);
+                match prev {
+                    Some(p) => {
+                        self.set_version_active(&p.id, true)?;
+                        self.set_skill_version(&sid, p.version, "active")?;
+                        restored.push(format!("{} -> v{}", sid, p.version));
+                    }
+                    None => {
+                        let _ = self.set_skill_version(&sid, cur_version, "retired");
+                        removed.push(sid.clone());
+                    }
+                }
+            }
+            let mut msg = String::new();
+            if !restored.is_empty() {
+                msg.push_str(&format!("rolled back skills: {}", restored.join(", ")));
+            }
+            if !removed.is_empty() {
+                if !msg.is_empty() {
+                    msg.push_str("; ");
+                }
+                msg.push_str(&format!("retired with no earlier version: {}", removed.join(", ")));
+            }
+            return Ok(msg);
+        }
+        let cur_version = active[0].version;
+        for v in &active {
+            self.set_version_active(&v.id, false)?;
+        }
+        let prev = versions.iter().filter(|v| !v.active && v.version < cur_version).max_by_key(|v| v.version);
+        match prev {
+            Some(p) => {
+                self.set_version_active(&p.id, true)?;
+                Ok(format!("rolled back '{}' from version {} to version {}", kind, cur_version, p.version))
+            }
+            None => Ok(format!("deactivated '{}' version {}; no earlier version to activate", kind, cur_version)),
+        }
     }
 
     pub fn active_strategies(&self) -> Result<Vec<VersionRecord>> {

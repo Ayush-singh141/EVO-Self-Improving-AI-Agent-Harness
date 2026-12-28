@@ -443,6 +443,25 @@ pub fn skills_dir(dir: &Path) -> PathBuf {
     dir.join("skills")
 }
 
+/// Resolve a stored skill path. New records store a path relative to the data
+/// directory, so copying the data folder keeps skills working. Old absolute
+/// paths are still accepted.
+pub fn skill_path(dir: &Path, stored: &str) -> PathBuf {
+    let p = Path::new(stored);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        dir.join(p)
+    }
+}
+
+/// Convert a skill directory path to the stored form: relative to the data
+/// directory when possible, with forward slashes.
+pub fn stored_skill_path(dir: &Path, path: &Path) -> String {
+    let rel = path.strip_prefix(dir).unwrap_or(path);
+    rel.to_string_lossy().replace('\\', "/")
+}
+
 pub fn db_path(dir: &Path) -> PathBuf {
     dir.join("evo.db")
 }

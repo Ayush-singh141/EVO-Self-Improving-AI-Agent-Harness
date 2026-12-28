@@ -1,4 +1,4 @@
-use crate::config::skills_dir;
+use crate::config::{skill_path, skills_dir, stored_skill_path};
 use crate::db::{new_id, now, ProposalRecord, ReflectionRecord, Store, TaskRecord};
 use crate::providers::{truncate, Message};
 use crate::router::Router;
@@ -169,12 +169,16 @@ fn slugify(objective: &str) -> String {
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| w.len() >= 3)
     {
-        let stop = ["the", "and", "for", "with", "from", "that", "this", "into", "please", "make", "create", "write", "file", "files"];
+        let stop = [
+            "the", "and", "for", "with", "from", "that", "this", "into", "please", "make",
+            "create", "write", "read", "file", "files", "then", "only", "contains", "verify",
+            "check", "each", "about", "after", "before", "also", "them", "they", "lines",
+        ];
         if stop.contains(&w) {
             continue;
         }
         parts.push(w.to_string());
-        if parts.len() >= 5 {
+        if parts.len() >= 4 {
             break;
         }
     }
@@ -336,19 +340,27 @@ pub fn process_reflection(
         proposal_ids.push(p.id.clone());
     }
 
-    // Level 2: skill creation from a successful reusable workflow.
-    if reflection.reusable_experience && reflection.success && !tools_used.is_empty() {
-        let draft = build_skill_draft(dir, task, reflection, steps, tools_used);
+    // Level 2: skill creation from a verified, successful, reusable workflow.
+    // Unverified runs never create or activate a skill.
+    if reflection.reusable_experience && reflection.success && reflection.verified && !tools_used.is_empty() {
+        let mut draft = build_skill_draft(dir, task, reflection, steps, tools_used);
+        // Reuse an existing near-duplicate skill instead of creating another one.
+        let reused = store.find_similar_skill(&draft.description)?;
+        if let Some(existing) = reused {
+            draft.id = existing.id.clone();
+            draft.name = existing.name.clone();
+            draft.path = skill_path(dir, &existing.path);
+        }
         let trajectory_summary: String = reflection.observations.join("\n");
         write_skill_draft(&draft, task, &trajectory_summary)?;
         let artifact = truncate(&draft.markdown, 4000);
-        let artifact_payload = json!({"skill_id": draft.id, "name": draft.name, "description": draft.description, "path": draft.path.to_string_lossy()}).to_string();
+        let stored_path = stored_skill_path(dir, &draft.path);
         match store.get_skill(&draft.id)? {
             Some(existing) => {
                 store.add_skill_version(&draft.id, existing.current_version + 1, &artifact, None)?;
                 store.set_skill_status(&draft.id, "candidate", None)?;
             }
-            None => store.add_skill(&draft.id, &draft.name, &draft.description, "candidate", &draft.path.to_string_lossy(), 1, &artifact)?,
+            None => store.add_skill(&draft.id, &draft.name, &draft.description, "candidate", &stored_path, 1, &artifact)?,
         }
         let (ok, msg) = match validate_skill_dir(&draft.path) {
             Ok(m) => (true, m),
@@ -363,7 +375,7 @@ pub fn process_reflection(
                 "skill",
                 &format!("New skill: {}", draft.name),
                 &format!("Validated reusable workflow ({})", msg),
-                json!({"skill_id": draft.id, "name": draft.name, "path": draft.path.to_string_lossy()}),
+                json!({"skill_id": draft.id, "name": draft.name, "path": stored_path}),
                 "promoted",
             );
             store.insert_proposal(&p)?;
@@ -383,7 +395,6 @@ pub fn process_reflection(
             store.insert_proposal(&p)?;
             proposal_ids.push(p.id.clone());
         }
-        let _ = artifact_payload;
         skill_id = Some(draft.id);
     }
 
@@ -421,10 +432,20 @@ pub fn process_reflection(
         }
     }
 
+    // Keep memory bounded after every learning pass.
+    store.prune_memory(200, 50)?;
+
     Ok(LearningReport { reflection_id: reflection.id.clone(), proposals: proposal_ids, skill_id })
 }
 
+/// Promote a strategy only when a passed benchmark evaluation exists for it.
 pub fn promote_strategy(store: &Store, p: &ProposalRecord) -> Result<i64> {
+    if !store.has_passed_evaluation(&p.id)? {
+        bail!(
+            "proposal {} has no passed benchmark evaluation. Run: evo eval run --proposal {} (full suite)",
+            p.id, p.id
+        );
+    }
     let version = store.add_version(Some(&p.id), 3, "strategy", &p.payload)?;
     store.set_proposal_status(&p.id, "promoted")?;
     Ok(version)

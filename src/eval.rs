@@ -147,7 +147,10 @@ pub async fn run_suite(agent: &mut Agent, proposal: Option<&ProposalRecord>, lim
     } else {
         regressions as f64 / baseline_passed as f64
     };
-    let passed = candidate_score >= baseline_score && regression_rate == 0.0 && candidate_score > 0.0;
+    // A proposal is promoted only on the full suite and only with a strict gain
+    // over the baseline. Ties do not promote.
+    let full_suite = tasks.len() == suite().len();
+    let passed = full_suite && candidate_score > baseline_score && regression_rate == 0.0;
     let rec = EvaluationRecord {
         id: new_id("eval"),
         proposal_id: proposal.map(|p| p.id.clone()),
@@ -158,6 +161,7 @@ pub async fn run_suite(agent: &mut Agent, proposal: Option<&ProposalRecord>, lim
         regression_rate,
         metrics: json!({
             "total": tasks.len(),
+            "full_suite": full_suite,
             "baseline_passed": baseline_passed,
             "candidate_passed": candidate_passed,
             "regressions": regressions,
@@ -172,7 +176,9 @@ pub async fn run_suite(agent: &mut Agent, proposal: Option<&ProposalRecord>, lim
         let guard = store.lock().map_err(|_| anyhow::anyhow!("store lock poisoned"))?;
         guard.insert_evaluation(&rec)?;
         if let Some(p) = proposal {
-            if passed {
+            if !full_suite {
+                // Partial run: record the evaluation but leave the proposal pending.
+            } else if passed {
                 learning::promote_strategy(&guard, p)?;
             } else {
                 guard.set_proposal_status(&p.id, "rejected")?;
