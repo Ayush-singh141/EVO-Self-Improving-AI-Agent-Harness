@@ -1,74 +1,219 @@
 # EVO
 
-EVO is a self‑improving AI agent runtime written in Rust. It runs tasks, learns from results, and proposes improvements (memory, skills, strategy) over time. It ships with a terminal CLI (`evo chat`, `evo run`) and a web dashboard.
+EVO is an open-source, self-improving AI agent written in Rust. It runs tasks in your terminal, learns from the results, and proposes improvements to its own memory, skills and strategy over time. It works on Windows, macOS and Linux.
 
-## Prerequisites
+EVO gives you:
 
-- **Rust toolchain** (stable) — install from https://rustup.rs
-- **Cargo** (comes with Rust)
-- **Docker** (optional) — used for sandboxed shell/python execution
-- **Qdrant** (optional) — vector store at `http://localhost:6333`
-- **PostgreSQL** (optional) — mirror at `postgres://postgres:admin@localhost:5432/evo`
-- An **OpenRouter API key** for the default provider
+- A fast CLI with a Claude Code style chat screen: ASCII art banner, live slash suggestions and an animated spinner.
+- `evo chat` with resume (`evo chat --resume`), auto-compaction of long chats, and `/change-provider` to switch provider inside the chat.
+- Subagents and parallel worker swarms (up to 10 workers) for big tasks.
+- Memory (episodic and semantic), reusable skills, evolution proposals with benchmark gates, and rollback.
+- Tools for files, restricted shell, Python, HTTP, a headless browser, MCP servers, scheduled tasks and a web dashboard.
+- On Windows, desktop tools that can see and control apps on your screen.
+- Five providers: OpenRouter, OpenAI, Anthropic, Gemini and Ollama (local models).
+
+## Requirements
+
+You need these to build and run EVO:
+
+- **Rust (stable)** with Cargo. Install it from <https://rustup.rs>.
+- **A C compiler**, because the SQLite library is built from source:
+  - Windows: "Build Tools for Visual Studio" with the C++ workload (the Rust MSVC toolchain asks for it).
+  - macOS: `xcode-select --install`.
+  - Linux: `sudo apt install build-essential` (or `gcc` and `make` on your distro).
+- **Git**, to clone the repository.
+- **An API key** for one provider. The default is OpenRouter. Ollama runs local models and needs no key.
+
+These are optional:
+
+- **Chrome, Chromium or Edge** for the browser tools. Set `EVO_BROWSER` to the browser path to pick one yourself.
+- **Python** if you want the Python tool to run snippets.
+- **Docker** for sandboxed shell and Python execution.
+- **Qdrant** for a vector memory store. The default is local SQLite.
+- **PostgreSQL** to mirror records to a database.
+
+On Windows, the desktop tools work on Windows only. Other tools work on all three systems.
 
 ## Setup
 
-1. Clone the repository.
+Follow these steps on any system.
 
-2. Install build dependencies (Rust, Cargo). Verify with:
+### 1. Clone and build
 
-   ```bash
-   cargo --version
-   rustc --version
-   ```
+```bash
+git clone <your-fork-or-repo-url> evo
+cd evo
+cargo build --release
+```
 
-3. Create the data directory and config:
+The binary is at `target/release/evo.exe` on Windows, and `target/release/evo` on macOS and Linux.
 
-   ```bash
-   mkdir -p .evo
-   ```
+### 2. Put the binary on your PATH
 
-   Add `.evo/config.toml` (see the sample in this repo) and `.evo/secrets.toml` with your API key:
+**Windows (PowerShell)**
 
-   ```toml
-   openrouter = "sk-or-v1-..."
-   ```
+```powershell
+New-Item -ItemType Directory -Force "$env:USERPROFILE\bin" | Out-Null
+Copy-Item target\release\evo.exe "$env:USERPROFILE\bin\evo.exe"
+[Environment]::SetEnvironmentVariable("Path", "$env:USERPROFILE\bin;" + [Environment]::GetEnvironmentVariable("Path", "User"), "User")
+```
 
-4. Set `EVO_HOME` to point at your global data folder (so you can run `evo` from any project):
+**macOS and Linux (bash or zsh)**
 
-   ```powershell
-   [Environment]::SetEnvironmentVariable("EVO_HOME", "C:\Users\<you>\.evo", "User")
-   ```
+```bash
+mkdir -p ~/.local/bin
+cp target/release/evo ~/.local/bin/evo
+```
 
-   Then open a **new** PowerShell window so the change takes effect.
+Then add `~/.local/bin` to your PATH. On macOS the default shell is zsh; on Linux it is often bash.
 
-5. Build the release binary:
+```zsh
+# zsh (macOS) — use ~/.bashrc for bash
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
+```
 
-   ```bash
-   cargo build --release
-   ```
+### 3. Choose where EVO keeps its data
 
-6. Install the binary to a folder on your PATH, for example:
+EVO keeps its config, database and skills in a data folder. You can pick it in three ways:
 
-   ```bash
-   cp target/release/evo.exe C:\Users\<you>\bin\evo.exe
-   ```
+1. `--dir <folder>` on the command line.
+2. The `EVO_HOME` environment variable.
+3. The default: a `.evo` folder in the current directory.
 
-   Make sure `C:\Users\<you>\bin` is on your user PATH.
+If you set `EVO_HOME` to a global folder, you can run `evo` from any project and your memory and skills carry over. In that case the tools work in the current folder, not in the data folder. Set `EVO_WORKSPACE` to use a different work folder.
 
-## Running
+**Windows (PowerShell)**
 
-- `evo chat` — interactive chat in the current folder.
-- `evo run "do something"` — run a single task.
-- `evo serve` — start the web dashboard at `http://127.0.0.1:8787/`.
-- `evo tool fs_list` — run a single tool.
+```powershell
+[Environment]::SetEnvironmentVariable("EVO_HOME", "$env:USERPROFILE\.evo", "User")
+```
 
-By default, EVO uses the `.evo` folder in the current directory. With `EVO_HOME` set, it uses `C:\Users\<you>\.evo` as global data so skills and memory carry across projects.
+Open a new PowerShell window after this command.
+
+**macOS and Linux (bash or zsh)**
+
+```zsh
+echo 'export EVO_HOME="$HOME/.evo"' >> ~/.zshrc
+```
+
+Open a new terminal, or run `source ~/.zshrc`.
+
+### 4. Initialize and add your API key
+
+```bash
+evo init
+```
+
+This creates the data folder, `config.toml`, the SQLite database and the `workspace` folder. Then store your API key. The key is saved in `secrets.toml` and is never written to `config.toml`.
+
+```bash
+evo config set-key openrouter sk-or-v1-...
+```
+
+You can also use an environment variable instead. EVO checks the environment variable first, for example `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` or `OLLAMA_API_KEY`.
+
+```bash
+export OPENROUTER_API_KEY="sk-or-v1-..."
+```
+
+On Windows PowerShell:
+
+```powershell
+$env:OPENROUTER_API_KEY = "sk-or-v1-..."
+```
+
+### 5. Pick free or paid models
+
+OpenRouter has two modes:
+
+```bash
+evo config set openrouter.mode free      # free models only (default)
+evo config set openrouter.mode default   # paid and free models mixed
+```
+
+To use another provider:
+
+```bash
+evo provider list          # show providers and key status
+evo provider use openai    # change the active provider
+evo provider test          # check the connection and list models
+```
+
+### 6. Check that it works
+
+```bash
+evo status
+evo chat
+```
+
+You can switch provider, model mode and API key inside the chat with `/change-provider`. No need to restart.
+
+## Using EVO
+
+- `evo chat` — start an interactive chat in the current folder.
+- `evo chat --resume` — pick a saved session and continue it.
+- `evo chat --yes` — auto-approve tools that normally ask first.
+- `evo run "do something"` — run one task and exit.
+- `evo run "do something" --yes` — run one task without approval prompts.
+- `evo serve` — start the web dashboard at <http://127.0.0.1:8787/>.
+- `evo tool fs_list` — run one tool by hand, for testing.
+- `evo tools` — list all tools and their permission class.
+
+### Chat commands
+
+Type `/` to see live suggestions, or use `/help` inside the chat.
+
+| Command | What it does |
+| --- | --- |
+| `/change-provider` | Switch provider and set its API key. |
+| `/yes` | Turn auto-approve for tools on or off. |
+| `/clear` | Clear the screen and the chat history. |
+| `/help` | Show the command list. |
+| `/exit`, `/quit` | Leave the chat. The session is saved. |
+
+### Other commands
+
+- `evo tasks list`, `show <id>`, `pause <id>`, `cancel <id>`, `resume <id>` — manage long tasks.
+- `evo memory search <text>`, `list`, `add`, `reindex` — manage memory and vectors.
+- `evo skills list`, `show <id>`, `test <id>` — manage learned skills.
+- `evo evolution list`, `show <id>`, `approve <id>`, `reject <id>`, `rollback` — review and apply self-improvements.
+- `evo eval run` — run the benchmark suite.
+- `evo mcp add <name> <command> [args...]`, `list`, `call <tool> '{...}'`, `remove <name>` — connect MCP servers.
+- `evo schedule add --every 30m "..."`, `list`, `run <id>`, `start` — run tasks on a timer or cron rule.
+- `evo sandbox test` — test the local or Docker sandbox.
+- `evo db sync` — copy SQLite records into PostgreSQL.
+- `evo audit` — show the tool audit log.
 
 ## Configuration
 
-Edit `.evo/config.toml` to change provider, model mode (`free` or `default`), sandbox, vector store, and other settings. Set `model_mode = "free"` for free OpenRouter models or `"default"` for paid models.
+Edit `config.toml` in your data folder, or use `evo config set <key> <value>`. Run `evo config show` to see the current values, with keys masked.
+
+Useful keys:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `provider` | `openrouter` | Active provider. |
+| `openrouter.mode` | `free` | `free` = zero-price models only. `default` = paid and free. |
+| `openrouter.model` | (auto) | Pin one model. Empty lets EVO pick. |
+| `max_steps` | `30` | Most steps for one task. |
+| `max_context_chars` | `60000` | Context size before auto-compaction starts. |
+| `auto_compact` | `true` | Summarize old chat history when the context fills. |
+| `require_approval` | `true` | Ask before write, shell, browser and other risky tools. |
+| `allow_desktop` | `true` | Allow desktop tools (Windows only). |
+| `allow_subagents` | `true` | Allow subagents and swarms. |
+| `sandbox` | `local` | `local` runs on your machine. `docker` runs in a container. |
+| `vector_store` | `local` | `local` (SQLite) or `qdrant`. |
+| `postgres_url` | (empty) | Set a URL to mirror records to PostgreSQL. |
+| `web_token` | (empty) | Login token for the dashboard. Keep it empty only on localhost. |
+
+Turn on the Docker sandbox with:
+
+```bash
+evo config set sandbox docker
+```
+
+Docker is optional. The default `local` sandbox needs no extra setup.
 
 ## License
 
-MIT
+Apache 2.0
