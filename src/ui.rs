@@ -2,7 +2,9 @@
 use colored::Colorize;
 use indicatif::{ProgressBar, ProgressStyle};
 use serde_json::Value;
-use std::sync::Mutex;
+use std::io::IsTerminal;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 // ---------- Terminal setup ----------
@@ -54,21 +56,13 @@ const RED: (u8, u8, u8) = (248, 113, 113);
 const YELLOW: (u8, u8, u8) = (253, 224, 71);
 const GREY: (u8, u8, u8) = (148, 163, 184);
 
-fn lerp(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
+fn mix(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
+    let t = t.clamp(0.0, 1.0);
     (
         (a.0 as f32 + (b.0 as f32 - a.0 as f32) * t) as u8,
         (a.1 as f32 + (b.1 as f32 - a.1 as f32) * t) as u8,
         (a.2 as f32 + (b.2 as f32 - a.2 as f32) * t) as u8,
     )
-}
-
-fn gradient(i: usize, n: usize) -> (u8, u8, u8) {
-    let t = if n <= 1 { 0.0 } else { i as f32 / (n - 1) as f32 };
-    if t < 0.5 {
-        lerp(TEAL, INDIGO, t * 2.0)
-    } else {
-        lerp(INDIGO, FUCHSIA, (t - 0.5) * 2.0)
-    }
 }
 
 pub fn accent(text: &str) -> String {
@@ -95,42 +89,202 @@ pub fn dim(text: &str) -> String {
     text.truecolor(GREY.0, GREY.1, GREY.2).to_string()
 }
 
+// ---------- Quantum glow helpers ----------
+
+// ---------- ASCII art ----------
+
+const ART: [&str; 6] = [
+    "  ███████╗██╗   ██╗ ██████╗ ",
+    "  ██╔════╝██║   ██║██╔═══██╗",
+    "  █████╗  ██║   ██║██║   ██║",
+    "  ██╔══╝  ╚██╗ ██╔╝██║   ██║",
+    "  ███████╗ ╚████╔╝ ╚██████╔╝",
+    "  ╚══════╝  ╚═══╝   ╚═════╝ ",
+];
+
+/// Art rows with the tagline set to the right of the letters.
+fn art_lines() -> Vec<String> {
+    let width = ART.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+    let col = width + 4;
+    ART.iter()
+        .enumerate()
+        .map(|(r, line)| {
+            let mut s = line.to_string();
+            if r == 2 || r == 3 {
+                let pad = col.saturating_sub(line.chars().count());
+                s.push_str(&" ".repeat(pad));
+                if r == 2 {
+                    s.push_str("✦ self-improving");
+                } else {
+                    s.push_str("  AI agent");
+                }
+            }
+            s
+        })
+        .collect()
+}
+
+/// Color the art with a teal → indigo → fuchsia wash.
+/// `pos` is the position of a bright light packet; it runs diagonally while it sweeps.
+fn render_art(lines: &[String], pos: f32) -> Vec<String> {
+    let rows = lines.len().max(2);
+    let maxw = lines.iter().map(|l| l.chars().count()).max().unwrap_or(1).max(1);
+    lines
+        .iter()
+        .enumerate()
+        .map(|(r, line)| {
+            let mut out = String::new();
+            for (i, ch) in line.chars().enumerate() {
+                if ch == ' ' {
+                    out.push(' ');
+                    continue;
+                }
+                let t = (r as f32 / (rows - 1) as f32) * 0.65 + (i as f32 / maxw as f32) * 0.35;
+                let base = if t < 0.5 {
+                    mix(TEAL, INDIGO, t * 2.0)
+                } else {
+                    mix(INDIGO, FUCHSIA, (t - 0.5) * 2.0)
+                };
+                let d = (i as f32 - pos + r as f32 * 1.4) / 4.0;
+                let amp = (-(d * d)).exp() * 0.9;
+                let (cr, cg, cb) = mix(base, (240, 255, 252), amp);
+                out.push_str(&ch.to_string().truecolor(cr, cg, cb).bold().to_string());
+            }
+            out
+        })
+        .collect()
+}
+
+/// Print the banner art. On a real console a light packet sweeps across it once.
+fn print_art() {
+    use std::io::Write;
+    let lines = art_lines();
+    if !std::io::stdout().is_terminal() {
+        for l in render_art(&lines, -999.0) {
+            println!("{}", l);
+        }
+        return;
+    }
+    let maxw = lines.iter().map(|l| l.chars().count()).max().unwrap_or(1) as f32;
+    let frames = 20;
+    let mut last = 0usize;
+    for f in 0..=frames {
+        let pos = -6.0 + (maxw + 14.0) * (f as f32 / frames as f32);
+        let rendered = render_art(&lines, pos);
+        let mut buf = String::new();
+        if last > 0 {
+            buf.push_str(&format!("\x1b[{}A", last));
+        }
+        for l in &rendered {
+            buf.push_str("\r\x1b[2K");
+            buf.push_str(l);
+            buf.push_str("\r\n");
+        }
+        last = rendered.len();
+        print!("{}", buf);
+        let _ = std::io::stdout().flush();
+        std::thread::sleep(Duration::from_millis(16));
+    }
+}
+
+/// Text colored along the same teal → indigo → fuchsia wash.
+fn gradient_text(text: &str) -> String {
+    let n = text.chars().count().max(2);
+    let mut out = String::new();
+    for (i, ch) in text.chars().enumerate() {
+        let t = i as f32 / (n - 1) as f32;
+        let (r, g, b) = if t < 0.5 {
+            mix(TEAL, INDIGO, t * 2.0)
+        } else {
+            mix(INDIGO, FUCHSIA, (t - 0.5) * 2.0)
+        };
+        out.push_str(&ch.to_string().truecolor(r, g, b).to_string());
+    }
+    out
+}
+
 // ---------- Spinner ----------
 
 static ACTIVE: Mutex<Option<ProgressBar>> = Mutex::new(None);
+static SPIN_MSG: Mutex<String> = Mutex::new(String::new());
+
+/// Shimmering "thinking" text. A bright packet moves along the word.
+/// Over time the packet spreads and calms, like a wave losing coherence.
+fn spin_text(msg: &str, secs: f32) -> String {
+    let chars: Vec<char> = msg.chars().collect();
+    if chars.is_empty() {
+        return String::new();
+    }
+    let n = chars.len() as f32;
+    let spread = 1.1 + (secs * 0.4).min(3.5);
+    let travel = n + spread * 2.0;
+    let centre = (secs * 5.0) % travel - spread;
+    let calm = (1.0 - secs / 18.0).max(0.45);
+    let mut out = String::new();
+    for (i, ch) in chars.iter().enumerate() {
+        let d = (i as f32 - centre) / spread;
+        let amp = (-(d * d)).exp() * calm;
+        let (r, g, b) = mix((120, 132, 176), (196, 252, 255), amp);
+        out.push_str(&ch.to_string().truecolor(r, g, b).to_string());
+    }
+    out
+}
 
 /// A "thinking" spinner shown while the model is called.
 pub struct Spinner {
     pb: ProgressBar,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Spinner {
     pub fn start(msg: &str) -> Self {
         let pb = ProgressBar::new_spinner();
-        let style = ProgressStyle::with_template("{spinner:.magenta} {msg} {elapsed:.dim}")
+        let style = ProgressStyle::with_template("{spinner:.cyan} {msg} {elapsed:.dim}")
             .unwrap_or_else(|_| ProgressStyle::default_spinner())
             .tick_chars("✢✳✶✻✽✻✶✳");
         pb.set_style(style);
-        pb.set_message(format!("{} {}", msg.truecolor(FUCHSIA.0, FUCHSIA.1, FUCHSIA.2).bold(), dim("…")));
-        pb.enable_steady_tick(Duration::from_millis(90));
+        pb.set_message(spin_text(msg, 0.0));
+        pb.enable_steady_tick(Duration::from_millis(80));
+        if let Ok(mut g) = SPIN_MSG.lock() {
+            *g = msg.to_string();
+        }
         if let Ok(mut g) = ACTIVE.lock() {
             *g = Some(pb.clone());
         }
-        Self { pb }
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_t = stop.clone();
+        let pb_t = pb.clone();
+        let handle = std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            while !stop_t.load(Ordering::Relaxed) {
+                let msg = SPIN_MSG.lock().map(|m| m.clone()).unwrap_or_default();
+                pb_t.set_message(spin_text(&msg, start.elapsed().as_secs_f32()));
+                std::thread::sleep(Duration::from_millis(65));
+            }
+        });
+        Self { pb, stop, handle: Some(handle) }
     }
 }
 
 /// Update the text next to the active spinner (for example, the model being tried).
 pub fn set_spinner_message(msg: &str) {
+    if let Ok(mut g) = SPIN_MSG.lock() {
+        *g = msg.to_string();
+    }
     if let Ok(g) = ACTIVE.lock() {
         if let Some(pb) = g.as_ref() {
-            pb.set_message(format!("{} {}", msg.truecolor(FUCHSIA.0, FUCHSIA.1, FUCHSIA.2).bold(), dim("…")));
+            pb.set_message(spin_text(msg, 0.0));
         }
     }
 }
 
 impl Drop for Spinner {
     fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
         self.pb.finish_and_clear();
         if let Ok(mut g) = ACTIVE.lock() {
             *g = None;
@@ -150,108 +304,378 @@ fn out(text: &str) {
 
 // ---------- Banner ----------
 
-const LOGO: [&str; 6] = [
-    r" ███████╗██╗   ██╗ ██████╗ ",
-    r" ██╔════╝██║   ██║██╔═══██╗",
-    r" █████╗  ██║   ██║██║   ██║",
-    r" ██╔══╝  ╚██╗ ██╔╝██║   ██║",
-    r" ███████╗ ╚████╔╝ ╚██████╔╝",
-    r" ╚══════╝  ╚═══╝   ╚═════╝ ",
-];
-
-fn rule(width: usize, label: Option<&str>) -> String {
-    let mut line = String::new();
-    for i in 0..width {
-        let (r, g, b) = gradient(i, width);
-        match label {
-            Some(l) if i >= 2 && i < 2 + l.chars().count() => line.push_str(&l.chars().nth(i - 2).unwrap().to_string().truecolor(r, g, b).to_string()),
-            _ => line.push_str(&"─".truecolor(r, g, b).to_string()),
-        }
-    }
-    line
+fn info_row(label: &str, value: &str) -> String {
+    format!("  {}  {}", dim(&format!("{:<10}", label)), value)
 }
 
-/// Big welcome banner for interactive chat.
+fn mode_mark(provider: &str, mode: &str) -> String {
+    if mode.is_empty() {
+        accent(provider)
+    } else if mode == "free" {
+        format!("{}  {}  {}", accent(provider), dim("·"), ok("free models"))
+    } else {
+        format!("{}  {}  {}", accent(provider), dim("·"), warn("paid + free mix"))
+    }
+}
+
+/// Colored background label, like a small status pill.
+fn pill(text: &str, bg: (u8, u8, u8)) -> String {
+    format!(
+        "\x1b[48;2;{};{};{}m\x1b[38;2;17;24;39m\x1b[1m {} \x1b[0m",
+        bg.0, bg.1, bg.2, text
+    )
+}
+
+/// Welcome banner for interactive chat.
 pub fn banner(provider: &str, mode: &str, models: &str, workspace: &str) {
     println!();
-    for (i, line) in LOGO.iter().enumerate() {
-        let (r, g, b) = gradient(i, LOGO.len());
-        println!("{}", line.truecolor(r, g, b).bold());
-    }
-    println!("  {}  {}", accent("◆").bold(), dim("self-improving AI agent"));
-    println!("  {}", rule(60, Some(" status ")));
-    out_plain(format!("  {} {}", dim("provider "), provider.truecolor(TEAL.0, TEAL.1, TEAL.2).bold()));
-    if !mode.is_empty() {
-        out_plain(format!(
-            "  {} {}",
-            dim("mode     "),
-            if mode == "free" { ok("free models only") } else { warn("paid + free mix") }
-        ));
-    }
-    if !models.is_empty() {
-        out_plain(format!("  {} {}", dim("models   "), dim(models)));
-    }
-    out_plain(format!("  {} {}", dim("workspace"), dim(workspace)));
-    println!("  {}", rule(60, Some("")));
+    print_art();
+    println!("  {}", gradient_text("↻ act · verify · learn · evolve — each run refines the next"));
     println!();
+    println!("{}", info_row("provider", &mode_mark(provider, mode)));
+    if !models.is_empty() {
+        println!("{}", info_row("models", &dim(models)));
+    }
+    println!("{}", info_row("workspace", &dim(workspace)));
 }
 
-fn out_plain(s: String) {
-    println!("{}", s);
-}
-
-/// Compact header for one-shot runs.
+/// Header for one-shot runs.
 pub fn header(provider: &str, mode: &str, models: &str) {
     println!();
-    println!("  {} {}", coral("⏺ EVO"), dim("· self-improving AI agent"));
-    if !mode.is_empty() {
-        println!(
-            "  {} {} {}",
-            dim("route   "),
-            accent(provider),
-            dim(&format!("(mode={})", mode))
-        );
-    } else {
-        println!("  {} {}", dim("route   "), accent(provider));
-    }
+    print_art();
+    println!("  {}", gradient_text("↻ act · verify · learn · evolve — each run refines the next"));
+    println!();
+    println!("{}", info_row("provider", &mode_mark(provider, mode)));
     if !models.is_empty() {
-        println!("  {} {}", dim("models  "), dim(models));
+        println!("{}", info_row("models", &dim(models)));
     }
-    println!("  {}", rule(60, None));
     println!();
 }
+
+/// Header shown when an interactive chat session starts.
+pub fn chat_header(session: &str, auto_approve: bool, resume: Option<(usize, String)>) {
+    let state = if auto_approve {
+        pill("auto-approve on", GREEN)
+    } else {
+        pill("auto-approve off", GREY)
+    };
+    println!(
+        "{}",
+        info_row("session", &format!("{}  {}  {}", accent(session), dim("·"), state))
+    );
+    if let Some((turns, title)) = resume {
+        println!(
+            "{}",
+            info_row(
+                "resumed",
+                &format!("{}  {}", ok(&format!("{} turns", turns)), dim(&format!("· {}", short(&title, 40))))
+            )
+        );
+    }
+    println!(
+        "{}",
+        info_row(
+            "commands",
+            &format!(
+                "{} {} {} {} {} {}",
+                accent("/help"),
+                dim("·"),
+                accent("/change-provider"),
+                dim("·"),
+                accent("/clear"),
+                dim("· /exit")
+            )
+        )
+    );
+    println!();
+}
+
+/// Slash commands shown by /help and the live suggestion list.
+pub const COMMANDS: &[(&str, &str)] = &[
+    ("/yes", "toggle auto-approve for tools"),
+    ("/change-provider", "switch provider and API key"),
+    ("/help", "show this help"),
+    ("/clear", "clear the screen and chat history"),
+    ("/exit", "quit EVO (also /quit)"),
+];
 
 /// Styled chat input prompt.
 pub fn print_prompt() {
-    print!("{} ", coral("❯"));
+    print!("{} ", accent("❯").bold());
     use std::io::Write;
     let _ = std::io::stdout().flush();
 }
 
 pub fn help() {
-    println!("  {}", dim("Commands"));
-    println!("    {} {}", accent("/yes  "), dim("toggle auto-approve for tools"));
-    println!("    {} {}", accent("/help "), dim("show this help"));
-    println!("    {} {}", accent("/clear"), dim("clear the screen"));
-    println!("    {} {}", accent("/exit "), dim("quit EVO (also /quit)"));
+    println!();
+    println!("  {}", accent("✻ commands").bold());
+    for (cmd, desc) in COMMANDS {
+        println!("  {}  {}", accent(&format!("{:<17}", cmd)), dim(desc));
+    }
+    println!("  {}  {}", accent(&format!("{:<17}", "/quit")), dim("quit EVO (also /exit)"));
+    println!();
     println!("  {}", dim("Tip: give a clear objective. EVO plans, uses tools, verifies and learns."));
 }
 
-/// Print the final answer of a task in a soft panel.
+// ---------- Interactive chat input with slash suggestions ----------
+
+const SUGGEST_LIMIT: usize = 8;
+
+fn slash_matches(buf: &str) -> Vec<(&'static str, &'static str)> {
+    if !buf.starts_with('/') || buf.contains(' ') {
+        return Vec::new();
+    }
+    COMMANDS
+        .iter()
+        .filter(|(cmd, _)| cmd.starts_with(buf) || (buf == "/q" && *cmd == "/exit"))
+        .copied()
+        .take(SUGGEST_LIMIT)
+        .collect()
+}
+
+fn console_width() -> usize {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Console::{GetConsoleScreenBufferInfo, GetStdHandle};
+        unsafe {
+            let handle = GetStdHandle((-11i32) as u32);
+            let mut info: windows_sys::Win32::System::Console::CONSOLE_SCREEN_BUFFER_INFO = std::mem::zeroed();
+            if GetConsoleScreenBufferInfo(handle, &mut info) != 0 {
+                let w = (info.srWindow.Right - info.srWindow.Left + 1) as usize;
+                if w > 0 {
+                    return w;
+                }
+            }
+            80
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        80
+    }
+}
+
+fn fit_line(cmd: &str, desc: &str, width: usize) -> String {
+    let head = format!("  {:<17} ", cmd);
+    let room = width.saturating_sub(head.chars().count() + 1);
+    let text: String = desc.chars().take(room).collect();
+    format!("{}{}", head, text)
+}
+
+fn draw_input(prompt: &str, buf: &[char], sugg: &[(&str, &str)], sel: Option<usize>) {
+    use std::io::Write;
+    let width = console_width().max(20);
+    let text_len = 2 + buf.len();
+    let rows_up = text_len / width;
+    let mut out = String::from("\r");
+    if rows_up > 0 {
+        out.push_str(&format!("\x1b[{}A", rows_up));
+    }
+    out.push_str("\x1b[J");
+    out.push_str(prompt);
+    if buf.is_empty() {
+        out.push_str(&dim("ask anything · / for commands"));
+    }
+    for ch in buf {
+        out.push(*ch);
+    }
+    for (i, (cmd, desc)) in sugg.iter().enumerate() {
+        out.push_str("\r\n");
+        let line = fit_line(cmd, desc, width);
+        let active = sel.map(|s| s == i).unwrap_or(i == 0);
+        if active {
+            out.push_str(&format!("\x1b[1m{}\x1b[0m", accent(&line)));
+        } else {
+            out.push_str(&dim(&line));
+        }
+    }
+    if !sugg.is_empty() {
+        out.push_str(&format!("\x1b[{}A", sugg.len()));
+        let col = text_len % width;
+        out.push('\r');
+        if col > 0 {
+            out.push_str(&format!("\x1b[{}C", col));
+        }
+    }
+    print!("{}", out);
+    let _ = std::io::stdout().flush();
+}
+
+fn finish_input(prompt: &str, buf: &[char]) {
+    use std::io::Write;
+    let width = console_width().max(20);
+    let text_len = 2 + buf.len();
+    let rows_up = text_len / width;
+    let mut out = String::from("\r");
+    if rows_up > 0 {
+        out.push_str(&format!("\x1b[{}A", rows_up));
+    }
+    out.push_str("\x1b[J");
+    out.push_str(prompt);
+    for ch in buf {
+        out.push(*ch);
+    }
+    out.push('\n');
+    print!("{}", out);
+    let _ = std::io::stdout().flush();
+}
+
+#[cfg(windows)]
+extern "C" {
+    fn _getwch() -> u16;
+}
+
+#[cfg(windows)]
+fn console_input() -> bool {
+    use windows_sys::Win32::System::Console::{GetConsoleMode, GetStdHandle};
+    unsafe {
+        let handle = GetStdHandle((-10i32) as u32);
+        let mut mode = 0u32;
+        GetConsoleMode(handle, &mut mode) != 0
+    }
+}
+
+#[cfg(not(windows))]
+fn console_input() -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn next_key() -> u16 {
+    unsafe { _getwch() }
+}
+
+/// Read one chat line. On a real Windows console the input is edited in place and
+/// typing `/` shows the matching slash commands below the prompt.
+/// Returns Ok(None) on Ctrl+C or end of input.
+pub fn read_chat_input() -> std::io::Result<Option<String>> {
+    let prompt = format!("{} ", accent("❯").bold());
+    if !console_input() {
+        print_prompt();
+        let mut line = String::new();
+        let n = std::io::stdin().read_line(&mut line)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        return Ok(Some(line.trim().to_string()));
+    }
+    #[cfg(windows)]
+    {
+        use std::io::Write;
+        let mut buf: Vec<char> = Vec::new();
+        let mut sel: Option<usize> = None;
+        let mut sugg = slash_matches("");
+        draw_input(&prompt, &buf, &sugg, sel);
+        loop {
+            let w = next_key();
+            if w == 0xE0 || w == 0x00 {
+                let code = next_key();
+                match code as u8 {
+                    b'H' => {
+                        if !sugg.is_empty() {
+                            let n = sugg.len();
+                            sel = Some(match sel {
+                                Some(s) if s > 0 => s - 1,
+                                Some(_) => n - 1,
+                                None => n - 1,
+                            });
+                        }
+                    }
+                    b'P' => {
+                        if !sugg.is_empty() {
+                            let n = sugg.len();
+                            sel = Some(match sel {
+                                Some(s) if s + 1 < n => s + 1,
+                                _ => 0,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+                draw_input(&prompt, &buf, &sugg, sel);
+                continue;
+            }
+            if (0xD800..0xDC00).contains(&w) {
+                let low = next_key();
+                if let Some(ch) = char::decode_utf16([w, low]).next().and_then(|r| r.ok()) {
+                    buf.push(ch);
+                }
+                sugg = slash_matches(&buf.iter().collect::<String>());
+                sel = None;
+                draw_input(&prompt, &buf, &sugg, sel);
+                continue;
+            }
+            match w {
+                0x0D => {
+                    let text: String = buf.iter().collect();
+                    let trimmed = text.trim().to_string();
+                    // If the line is a partial slash command, complete it first.
+                    if sel.is_some() || (trimmed.starts_with('/') && !COMMANDS.iter().any(|(c, _)| *c == trimmed) && !sugg.is_empty()) {
+                        let pick = sugg.get(sel.unwrap_or(0));
+                        if let Some((cmd, _)) = pick {
+                            if trimmed != *cmd && !trimmed.contains(' ') {
+                                buf = cmd.chars().collect();
+                                sugg = slash_matches(cmd);
+                                sel = None;
+                                draw_input(&prompt, &buf, &sugg, sel);
+                                continue;
+                            }
+                        }
+                    }
+                    finish_input(&prompt, &buf);
+                    let _ = std::io::stdout().flush();
+                    return Ok(Some(trimmed));
+                }
+                0x08 => {
+                    if buf.pop().is_some() {
+                        sugg = slash_matches(&buf.iter().collect::<String>());
+                        sel = None;
+                        draw_input(&prompt, &buf, &sugg, sel);
+                    }
+                }
+                0x09 => {
+                    if let Some((cmd, _)) = sugg.get(sel.unwrap_or(0)) {
+                        buf = cmd.chars().collect();
+                        sugg = slash_matches(cmd);
+                        sel = None;
+                        draw_input(&prompt, &buf, &sugg, sel);
+                    }
+                }
+                0x03 => {
+                    finish_input(&prompt, &buf);
+                    return Ok(None);
+                }
+                0x1B => {}
+                c if c >= 0x20 => {
+                    if let Some(ch) = char::from_u32(c as u32) {
+                        buf.push(ch);
+                        sugg = slash_matches(&buf.iter().collect::<String>());
+                        sel = None;
+                        draw_input(&prompt, &buf, &sugg, sel);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        unreachable!()
+    }
+}
+
+/// Print the final answer of a task, Claude Code style.
 pub fn answer(text: &str, verified: bool, secs: f64, task_id: &str) {
     println!();
-    let bar = "│ ".truecolor(INDIGO.0, INDIGO.1, INDIGO.2).to_string();
     for line in text.trim_end().lines() {
-        println!("  {}{}", bar, line);
+        println!("  {}", line);
     }
     println!();
-    let badge = if verified { ok("✔ verified") } else { warn("⚠ unverified") };
+    let badge = if verified { pill("✔ verified", GREEN) } else { pill("⚠ unverified", YELLOW) };
     println!(
-        "  {} {}  {}  {}",
+        "  {}  {}",
         badge,
-        dim("·"),
-        dim(&format!("{:.1}s", secs)),
-        dim(&format!("· task {}", task_id))
+        dim(&format!("{:.1}s · task {}", secs, task_id))
     );
     println!();
 }
@@ -336,21 +760,8 @@ pub fn event(event: &str, payload: &Value) {
             }
             out(&format!("  {} {} {}", dim("⎿"), head, dim(tail.trim_start_matches(" · "))));
         }
-        "verification.completed" => {
-            let verified = payload.get("verified").and_then(|v| v.as_bool()).unwrap_or(false);
-            let notes = text("notes");
-            let line = if verified {
-                format!("  {} {}", ok("✔"), ok("verified"))
-            } else {
-                format!("  {} {}", warn("⚠"), warn("unverified"))
-            };
-            if notes.is_empty() {
-                out(&line);
-            } else {
-                out(&format!("{} {}", line, dim(&format!("· {}", one_line(&notes, 100)))));
-            }
-        }
-        "evolution.proposed" => {}
+        // The final answer panel shows the verification badge once.
+        "verification.completed" | "evolution.proposed" => {}
         "evolution.completed" => {
             let n = payload.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
             if n > 0 {
@@ -405,6 +816,51 @@ pub fn event(event: &str, payload: &Value) {
                 ok("↳"),
                 dim(&format!("subagent task {}", text("subagent_task"))),
                 if payload.get("verified").and_then(|v| v.as_bool()).unwrap_or(false) { ok("verified") } else { warn("unverified") }
+            ));
+        }
+        "swarm.started" => {
+            let n = payload.get("agents").and_then(|v| v.as_u64()).unwrap_or(0);
+            out(&format!(
+                "  {} {} {}",
+                accent("⇉"),
+                "swarm".bold(),
+                dim(&format!("{} worker{} deployed", n, if n == 1 { "" } else { "s" }))
+            ));
+        }
+        "swarm.completed" => {
+            let n = payload.get("completed").and_then(|v| v.as_u64()).unwrap_or(0);
+            let total = payload.get("agents").and_then(|v| v.as_u64()).unwrap_or(0);
+            out(&format!(
+                "  {} {} {}",
+                ok("⇉"),
+                "swarm done".bold(),
+                dim(&format!("{}/{} workers completed", n, total))
+            ));
+        }
+        "context.compacted" => {
+            let removed = payload.get("removed_messages").and_then(|v| v.as_u64()).unwrap_or(0);
+            let before = payload.get("before_chars").and_then(|v| v.as_u64()).unwrap_or(0);
+            let after = payload.get("after_chars").and_then(|v| v.as_u64()).unwrap_or(0);
+            let scope = text("scope");
+            out(&format!(
+                "  {} {} {}",
+                accent("⟳"),
+                "compact".bold(),
+                dim(&format!(
+                    "summarized {} old message{} ({} → {} chars, {})",
+                    removed,
+                    if removed == 1 { "" } else { "s" },
+                    before,
+                    after,
+                    if scope.is_empty() { "task" } else { &scope }
+                ))
+            ));
+        }
+        "context.compact_failed" => {
+            out(&format!(
+                "  {} {}",
+                warn("⚠"),
+                dim(&format!("compaction failed: {}", one_line(&text("error"), 100)))
             ));
         }
         "postgres.synced" => {

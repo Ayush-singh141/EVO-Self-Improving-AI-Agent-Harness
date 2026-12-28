@@ -172,6 +172,8 @@ async fn api_config(State(st): State<AppState>) -> Response {
         "allow_write": cfg.allow_write,
         "allow_http": cfg.allow_http,
         "allow_browser": cfg.allow_browser,
+        "allow_desktop": cfg.allow_desktop,
+        "auto_compact": cfg.auto_compact,
         "allow_subagents": cfg.allow_subagents,
         "learning_enabled": cfg.learning_enabled,
         "sandbox": cfg.sandbox,

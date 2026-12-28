@@ -63,6 +63,8 @@ pub struct Config {
     pub task_timeout_seconds: u64,
     pub tool_timeout_seconds: u64,
     pub max_context_chars: usize,
+    /// Summarize older conversation history when the context gets full (auto-compaction).
+    pub auto_compact: bool,
     /// Ask before destructive or external tools run.
     pub require_approval: bool,
     pub allow_shell: bool,
@@ -81,6 +83,8 @@ pub struct Config {
     pub sandbox_network: String,
     pub allow_browser: bool,
     pub browser_timeout_seconds: u64,
+    /// Let the agent interact with apps on the user's device (Windows desktop tools).
+    pub allow_desktop: bool,
     /// Vector memory backend: "local" (SQLite) or "qdrant".
     pub vector_store: String,
     /// "" = local hashing embedder; or an OpenAI-compatible provider name (openai, ollama, ...).
@@ -110,6 +114,7 @@ impl Default for Config {
             task_timeout_seconds: 900,
             tool_timeout_seconds: 60,
             max_context_chars: 60_000,
+            auto_compact: true,
             require_approval: true,
             allow_shell: true,
             allow_write: true,
@@ -124,6 +129,7 @@ impl Default for Config {
             sandbox_network: "none".into(),
             allow_browser: true,
             browser_timeout_seconds: 30,
+            allow_desktop: true,
             vector_store: "local".into(),
             embedding_provider: String::new(),
             embedding_model: "text-embedding-3-small".into(),
@@ -257,10 +263,25 @@ impl Config {
                 return Some(v.trim().to_string());
             }
         }
-        if let Ok(secrets) = load_secrets(dir) {
-            if let Some(v) = secrets.keys.get(provider) {
-                if !v.trim().is_empty() {
-                    return Some(v.trim().to_string());
+        let mut candidates = vec![dir.to_path_buf()];
+        if let Ok(home) = std::env::var("EVO_HOME") {
+            let p = PathBuf::from(home);
+            if !p.as_os_str().is_empty() && p != dir {
+                candidates.push(p);
+            }
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+            let p = PathBuf::from(profile).join(".evo");
+            if p != dir && !candidates.contains(&p) {
+                candidates.push(p);
+            }
+        }
+        for d in candidates {
+            if let Ok(secrets) = load_secrets(&d) {
+                if let Some(v) = secrets.keys.get(provider) {
+                    if !v.trim().is_empty() {
+                        return Some(v.trim().to_string());
+                    }
                 }
             }
         }
@@ -317,6 +338,7 @@ impl Config {
             "task_timeout_seconds" => self.task_timeout_seconds = parse_num(value)?,
             "tool_timeout_seconds" => self.tool_timeout_seconds = parse_num(value)?,
             "max_context_chars" => self.max_context_chars = parse_num(value)?,
+            "auto_compact" => self.auto_compact = parse_bool(value)?,
             "memory_top_k" => self.memory_top_k = parse_num(value)?,
             "require_approval" => self.require_approval = parse_bool(value)?,
             "allow_shell" => self.allow_shell = parse_bool(value)?,
@@ -327,6 +349,7 @@ impl Config {
             "allow_subagents" => self.allow_subagents = parse_bool(value)?,
             "allow_browser" => self.allow_browser = parse_bool(value)?,
             "browser_timeout_seconds" => self.browser_timeout_seconds = parse_num(value)?,
+            "allow_desktop" => self.allow_desktop = parse_bool(value)?,
             "sandbox" => {
                 if !matches!(value, "local" | "docker") {
                     bail!("value for sandbox must be 'local' or 'docker'");

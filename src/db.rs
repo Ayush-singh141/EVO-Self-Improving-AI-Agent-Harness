@@ -13,6 +13,17 @@ pub fn new_id(prefix: &str) -> String {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionSummary {
+    pub id: String,
+    pub title: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub turns: i64,
+    pub last_objective: String,
+    pub last_result: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TaskRecord {
     pub id: String,
     pub session_id: String,
@@ -262,6 +273,56 @@ CREATE TABLE IF NOT EXISTS schedules (
             params![id, title, now()],
         )?;
         Ok(())
+    }
+
+    /// List saved sessions with task counts, newest activity first.
+    pub fn list_sessions(&self, limit: i64) -> Result<Vec<SessionSummary>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.id, COALESCE(s.title, '') AS title, s.created_at,
+                    COUNT(t.id) AS turns,
+                    COALESCE(MAX(t.updated_at), s.created_at) AS updated_at,
+                    COALESCE((SELECT objective FROM tasks t2 WHERE t2.session_id = s.id ORDER BY t2.rowid DESC LIMIT 1), '') AS last_objective,
+                    (SELECT result FROM tasks t3 WHERE t3.session_id = s.id AND t3.result IS NOT NULL ORDER BY t3.rowid DESC LIMIT 1) AS last_result
+             FROM sessions s LEFT JOIN tasks t ON t.session_id = s.id
+             WHERE s.id NOT LIKE 'subagent:%' AND s.id NOT LIKE 'sched:%'
+             GROUP BY s.id
+             HAVING COUNT(t.id) > 0
+             ORDER BY updated_at DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], |r| {
+            Ok(SessionSummary {
+                id: r.get("id")?,
+                title: r.get("title")?,
+                created_at: r.get("created_at")?,
+                updated_at: r.get("updated_at")?,
+                turns: r.get("turns")?,
+                last_objective: r.get("last_objective")?,
+                last_result: r.get("last_result")?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Load completed user/assistant turns for a session in chronological order.
+    pub fn load_session_messages(&self, session_id: &str) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT objective, COALESCE(result, '') FROM tasks
+             WHERE session_id = ?1 AND status = 'completed'
+             ORDER BY created_at ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     pub fn create_task(&self, session_id: &str, objective: &str, max_steps: i64) -> Result<TaskRecord> {

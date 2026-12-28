@@ -300,6 +300,129 @@ pub fn tool_defs() -> Vec<ToolDef> {
             permission: Permission::Execute,
             destructive: true,
         },
+        ToolDef {
+            spec: ToolSpec {
+                name: "spawn_swarm".into(),
+                description: "Deploy a swarm of parallel worker subagents for a complex task. Give a tasks list (one self-contained objective per worker, max 10), or give objective with count to split one objective across count workers. Workers share the main workspace when shared_workspace is true (default), so their files are visible to you; set it to false for isolated workspaces. Returns a combined report of all worker results.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "tasks": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "List of self-contained worker objectives (preferred)"
+                        },
+                        "objective": {"type": "string", "description": "Single objective to split when tasks is not given"},
+                        "count": {"type": "integer", "description": "Number of workers when using objective (default 2, max 10)"},
+                        "max_steps": {"type": "integer", "description": "Step budget per worker (default 10, max 30)"},
+                        "shared_workspace": {"type": "boolean", "description": "Share the main workspace with all workers (default true)"}
+                    }
+                }),
+            },
+            permission: Permission::Execute,
+            destructive: true,
+        },
+        ToolDef {
+            spec: ToolSpec {
+                name: "desktop_list_windows".into(),
+                description: "List visible windows on the user's desktop with hwnd, pid, app name, screen bounds and title (Windows). Use this before desktop_focus/click/type.".into(),
+                parameters: json!({"type": "object", "properties": {}}),
+            },
+            permission: Permission::External,
+            destructive: true,
+        },
+        ToolDef {
+            spec: ToolSpec {
+                name: "desktop_focus".into(),
+                description: "Bring an app window on the user's desktop to the foreground by title substring or pid (Windows). Requires approval.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "title": {"type": "string", "description": "Window title substring (case-insensitive)"},
+                        "pid": {"type": "integer", "description": "Process id (alternative to title)"}
+                    }
+                }),
+            },
+            permission: Permission::External,
+            destructive: true,
+        },
+        ToolDef {
+            spec: ToolSpec {
+                name: "desktop_screenshot".into(),
+                description: "Capture a PNG screenshot of the whole desktop (all monitors) and save it inside the workspace (default screenshots/desktop-<id>.png). Use coordinates from this screenshot with desktop_click (Windows).".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Workspace-relative output path (optional)"}
+                    }
+                }),
+            },
+            permission: Permission::External,
+            destructive: true,
+        },
+        ToolDef {
+            spec: ToolSpec {
+                name: "desktop_click".into(),
+                description: "Move the mouse and click at desktop pixel coordinates (Windows). Use desktop_screenshot to find coordinates first.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "x": {"type": "integer", "description": "Screen x coordinate"},
+                        "y": {"type": "integer", "description": "Screen y coordinate"},
+                        "button": {"type": "string", "description": "left (default), right or middle"},
+                        "clicks": {"type": "integer", "description": "Click count 1-3 (default 1)"}
+                    },
+                    "required": ["x", "y"]
+                }),
+            },
+            permission: Permission::External,
+            destructive: true,
+        },
+        ToolDef {
+            spec: ToolSpec {
+                name: "desktop_type".into(),
+                description: "Type text into the currently focused app on the user's desktop via clipboard paste (Windows). Focus the input with desktop_focus/desktop_click first.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "text": {"type": "string", "description": "Text to type"}
+                    },
+                    "required": ["text"]
+                }),
+            },
+            permission: Permission::External,
+            destructive: true,
+        },
+        ToolDef {
+            spec: ToolSpec {
+                name: "desktop_key".into(),
+                description: "Press a key or key combination in the currently focused app on the user's desktop (Windows). Examples: Enter, Tab, Esc, Ctrl+S, Alt+F4, Ctrl+Shift+T, or a single character.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "keys": {"type": "string", "description": "Key or combination such as Enter or Ctrl+S"}
+                    },
+                    "required": ["keys"]
+                }),
+            },
+            permission: Permission::External,
+            destructive: true,
+        },
+        ToolDef {
+            spec: ToolSpec {
+                name: "desktop_open".into(),
+                description: "Open an app or URL on the user's device (Windows), for example notepad, calc, or https://example.com. Requires approval.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "target": {"type": "string", "description": "App name, file path or URL to open"}
+                    },
+                    "required": ["target"]
+                }),
+            },
+            permission: Permission::External,
+            destructive: true,
+        },
     ]
 }
 
@@ -376,11 +499,18 @@ pub fn check_policy(cfg: &Config, tool: &str) -> PolicyDecision {
                 PolicyDecision { allowed: true, needs_approval: cfg.require_approval, reason: "headless browser interaction".into() }
             }
         }
-        "spawn_subagent" => {
+        "spawn_subagent" | "spawn_swarm" => {
             if !cfg.allow_subagents {
                 PolicyDecision { allowed: false, needs_approval: false, reason: "subagents are disabled (allow_subagents=false)".into() }
             } else {
-                PolicyDecision { allowed: true, needs_approval: cfg.require_approval, reason: "spawn worker subagent".into() }
+                PolicyDecision { allowed: true, needs_approval: cfg.require_approval, reason: "spawn worker subagent(s)".into() }
+            }
+        }
+        t if t.starts_with("desktop_") => {
+            if !cfg.allow_desktop {
+                PolicyDecision { allowed: false, needs_approval: false, reason: "desktop interaction is disabled (allow_desktop=false)".into() }
+            } else {
+                PolicyDecision { allowed: true, needs_approval: cfg.require_approval, reason: "desktop interaction with user apps".into() }
             }
         }
         _ => PolicyDecision { allowed: false, needs_approval: def.destructive, reason: "unhandled tool".into() },
@@ -800,6 +930,9 @@ fn search_dir(root: &Path, pattern: &str, max_matches: usize, max_file_bytes: u6
 pub async fn execute(name: &str, args: &Value, ctx: &ToolContext) -> ToolResult {
     if name.starts_with("browser_") {
         return crate::browser::execute(name, args, ctx).await;
+    }
+    if name.starts_with("desktop_") {
+        return crate::desktop::execute(name, args, ctx).await;
     }
     let max = ctx.max_output_chars;
     match name {

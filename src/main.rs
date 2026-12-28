@@ -5,7 +5,7 @@ use evo::db::{self, Store};
 use evo::eval;
 use evo::learning;
 use evo::memory;
-use evo::providers::{http_client, truncate};
+use evo::providers::{http_client, truncate, Message};
 use evo::sched;
 use chrono::Local;
 use evo::router;
@@ -62,6 +62,9 @@ enum Commands {
         /// Auto-approve destructive/external tools
         #[arg(long)]
         yes: bool,
+        /// Choose a saved session and continue it
+        #[arg(long)]
+        resume: bool,
     },
     /// Inspect, pause, resume or cancel tasks
     Tasks {
@@ -351,6 +354,160 @@ fn route_parts(cfg: &Config, router: Option<&router::Router>) -> (String, String
     (models, mode)
 }
 
+fn choose_session(sessions: &[db::SessionSummary]) -> Result<Option<db::SessionSummary>> {
+    println!("  {}", ui::dim("Saved sessions"));
+    println!(
+        "  {:<3} {:<19} {:<5} {:<14} {}",
+        "#",
+        "UPDATED",
+        "TURNS",
+        "SESSION",
+        "TITLE"
+    );
+    for (i, s) in sessions.iter().enumerate() {
+        let updated = s.updated_at.replace('T', " ");
+        let updated: String = updated.chars().take(19).collect();
+        println!(
+            "  {:<3} {:<19} {:<5} {:<14} {}",
+            i + 1,
+            updated,
+            s.turns,
+            s.id,
+            truncate(&s.title, 60)
+        );
+    }
+    println!();
+    loop {
+        print!("  Select session number or ID (q to cancel): ");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        let n = std::io::stdin().read_line(&mut line)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let choice = line.trim();
+        if choice.is_empty() || choice.eq_ignore_ascii_case("q") {
+            return Ok(None);
+        }
+        if let Ok(idx) = choice.parse::<usize>() {
+            if idx >= 1 && idx <= sessions.len() {
+                return Ok(Some(sessions[idx - 1].clone()));
+            }
+        }
+        if let Some(s) = sessions.iter().find(|s| s.id == choice) {
+            return Ok(Some(s.clone()));
+        }
+        println!(
+            "  {} Enter a number from 1 to {}, a session ID, or q.",
+            ui::warn("⚠"),
+            sessions.len()
+        );
+    }
+}
+
+async fn change_provider_chat(agent: &mut Agent, cfg: &mut Config, dir: &Path) -> Result<()> {
+    println!("  {}", ui::dim("Choose a provider"));
+    for (i, name) in PROVIDER_NAMES.iter().enumerate() {
+        let p = cfg.provider_cfg(name).unwrap();
+        let active = if *name == cfg.provider { "(active)" } else { "" };
+        let key_state = if *name == "ollama" {
+            "key: not needed"
+        } else if cfg.api_key(dir, name).is_some() {
+            "key: set"
+        } else {
+            "key: missing"
+        };
+        let model = if p.model.is_empty() { "(auto)" } else { p.model.as_str() };
+        println!(
+            "    {}. {:<11} {:<9} mode: {:<8} model: {:<28} {}",
+            i + 1,
+            name,
+            active,
+            if *name == "openrouter" { p.model_mode.as_str() } else { "-" },
+            model,
+            key_state
+        );
+    }
+    print!("  Provider number or name (empty to cancel): ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    let n = std::io::stdin().read_line(&mut line)?;
+    if n == 0 {
+        return Ok(());
+    }
+    let choice = line.trim();
+    if choice.is_empty() {
+        return Ok(());
+    }
+    let provider = if let Ok(idx) = choice.parse::<usize>() {
+        if idx >= 1 && idx <= PROVIDER_NAMES.len() {
+            PROVIDER_NAMES[idx - 1].to_string()
+        } else {
+            println!("  {} Invalid provider selection.", ui::warn("⚠"));
+            return Ok(());
+        }
+    } else if PROVIDER_NAMES.contains(&choice) {
+        choice.to_string()
+    } else {
+        println!("  {} Unknown provider '{}'.", ui::warn("⚠"), choice);
+        return Ok(());
+    };
+    if provider != "ollama" {
+        print!("  API key for {} (empty keeps current): ", provider);
+        let _ = std::io::stdout().flush();
+        let mut key_line = String::new();
+        let n = std::io::stdin().read_line(&mut key_line)?;
+        if n == 0 {
+            return Ok(());
+        }
+        let key = key_line.trim();
+        if !key.is_empty() {
+            config::set_secret(dir, &provider, key)?;
+            println!(
+                "  {} stored API key for '{}' in {}",
+                ui::ok("✔"),
+                provider,
+                dir.join("secrets.toml").display()
+            );
+        } else if cfg.api_key(dir, &provider).is_none() {
+            println!(
+                "  {} No API key for '{}'. Run /change-provider again or: evo config set-key {} <key>",
+                ui::warn("⚠"),
+                provider,
+                provider
+            );
+            return Ok(());
+        }
+    }
+    let mut new_cfg = cfg.clone();
+    new_cfg.provider = provider.clone();
+    match agent.apply_config(new_cfg.clone()).await {
+        Ok(()) => {
+            new_cfg.save(dir)?;
+            *cfg = new_cfg;
+            let (models, mode) = route_parts(cfg, agent.router.as_ref());
+            println!(
+                "  {} switched provider to {}{}",
+                ui::ok("✔"),
+                ui::accent(&provider),
+                if mode.is_empty() { String::new() } else { format!(" · mode {}", mode) }
+            );
+            if !models.is_empty() {
+                println!("  {} {}", ui::dim("models"), ui::dim(&models));
+            }
+        }
+        Err(e) => {
+            println!(
+                "  {} could not switch to '{}': {:#}",
+                ui::err("✘"),
+                provider,
+                e
+            );
+        }
+    }
+    Ok(())
+}
+
 fn mask_key(k: &Option<String>) -> Option<String> {
     k.as_ref().map(|v| {
         if v.len() <= 6 {
@@ -545,26 +702,30 @@ async fn run(cli: Cli, dir: &Path) -> Result<()> {
                 let (models, mode) = route_parts(&cfg, agent.router.as_ref());
                 ui::header(&cfg.provider, &mode, &models);
             }
+            let started = std::time::Instant::now();
             let task_res = agent
                 .run_task(&objective, RunOptions { session_id: args.session, max_steps: args.max_steps })
                 .await;
+            agent.wait_background().await;
             evo::browser::shutdown().await;
             let task = task_res?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&task)?);
             } else {
-                println!("\n=== Result (task {}) ===", task.id);
-                println!("status: {} | verified: {}", task.status, task.verified);
-                if let Some(r) = &task.result {
-                    println!("{}", r);
-                }
+                ui::answer(
+                    &task.result.clone().unwrap_or_default(),
+                    task.verified,
+                    started.elapsed().as_secs_f64(),
+                    &task.id,
+                );
                 if let Some(e) = &task.error {
-                    println!("note: {}", e);
+                    println!("  {} {}", ui::warn("⚠"), ui::dim(e));
+                    println!();
                 }
             }
         }
-        Commands::Chat { yes } => {
-            let cfg = Config::load(dir)?;
+        Commands::Chat { yes, resume } => {
+            let mut cfg = Config::load(dir)?;
             let learning = cfg.learning_enabled;
             let opts = AgentOptions {
                 auto_approve: yes,
@@ -574,6 +735,7 @@ async fn run(cli: Cli, dir: &Path) -> Result<()> {
                 quiet: false,
             };
             let mut agent = make_agent(dir, cfg.clone(), opts).await?;
+            agent.keep_history = true;
             let (models, mode) = route_parts(&cfg, agent.router.as_ref());
             let workspace = std::fs::canonicalize(&agent.workspace)
                 .map(|p| p.display().to_string())
@@ -581,25 +743,37 @@ async fn run(cli: Cli, dir: &Path) -> Result<()> {
                 .trim_start_matches("\\\\?\\")
                 .to_string();
             ui::banner(&cfg.provider, &mode, &models, &workspace);
-            let session = db::new_id("sess");
-            println!(
-                "  {} {}  {}",
-                ui::accent("EVO chat"),
-                ui::dim(&format!("· session {}", session)),
-                if agent.auto_approve { ui::ok("auto-approve on") } else { ui::dim("auto-approve off") }
-            );
-            println!("  {}", ui::dim("Type /help for commands. Press Ctrl+C to exit."));
-            println!();
-            loop {
-                ui::print_prompt();
-                let _ = std::io::stdout().flush();
-                let mut line = String::new();
-                let n = std::io::stdin().read_line(&mut line)?;
-                if n == 0 {
-                    println!();
-                    break;
+            let mut session = db::new_id("sess");
+            let mut resume_info: Option<(usize, String)> = None;
+            if resume {
+                let store = Store::open(&config::db_path(dir))?;
+                let sessions = store.list_sessions(30)?;
+                if sessions.is_empty() {
+                    println!("  {}", ui::dim("No saved sessions yet. Starting a new chat."));
+                } else if let Some(chosen) = choose_session(&sessions)? {
+                    let msgs = store.load_session_messages(&chosen.id)?;
+                    let turns = msgs.len();
+                    for (objective, answer) in msgs {
+                        agent.chat_history.push(Message::user(objective));
+                        if !answer.trim().is_empty() {
+                            agent.chat_history.push(Message::assistant(answer));
+                        }
+                    }
+                    session = chosen.id.clone();
+                    resume_info = Some((turns, chosen.title.clone()));
+                } else {
+                    println!("  {}", ui::dim("No session selected. Starting a new chat."));
                 }
-                let line = line.trim().to_string();
+            }
+            ui::chat_header(&session, agent.auto_approve, resume_info.clone());
+            loop {
+                let line = match ui::read_chat_input()? {
+                    Some(line) => line,
+                    None => {
+                        println!("  {}", ui::dim("Bye. Session saved."));
+                        break;
+                    }
+                };
                 if line.is_empty() {
                     continue;
                 }
@@ -622,7 +796,15 @@ async fn run(cli: Cli, dir: &Path) -> Result<()> {
                 }
                 if line == "/clear" {
                     print!("\x1b[2J\x1b[3J\x1b[H");
+                    agent.clear_history();
+                    println!("  {}", ui::dim("Cleared conversation history."));
                     let _ = std::io::stdout().flush();
+                    continue;
+                }
+                if line == "/change-provider" {
+                    if let Err(e) = change_provider_chat(&mut agent, &mut cfg, dir).await {
+                        println!("  {} {:#}", ui::err("✘"), e);
+                    }
                     continue;
                 }
                 if line.starts_with('/') {
@@ -648,6 +830,7 @@ async fn run(cli: Cli, dir: &Path) -> Result<()> {
                     }
                 }
             }
+            agent.wait_background().await;
             evo::browser::shutdown().await;
         }
         Commands::Tasks { cmd } => {
@@ -691,6 +874,7 @@ async fn run(cli: Cli, dir: &Path) -> Result<()> {
                     };
                     let mut agent = make_agent(dir, cfg, opts).await?;
                     let task_res = agent.resume_task(&id, max_steps).await;
+                    agent.wait_background().await;
                     evo::browser::shutdown().await;
                     let task = task_res?;
                     if json {
