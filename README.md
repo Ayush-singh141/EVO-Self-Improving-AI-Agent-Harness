@@ -216,4 +216,4 @@ Docker is optional. The default `local` sandbox needs no extra setup.
 
 ## License
 
-Apache 2.0
+Apache License 2.0. See the [LICENSE](LICENSE) file for the full text.

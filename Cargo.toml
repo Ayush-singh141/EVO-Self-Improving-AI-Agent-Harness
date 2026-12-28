@@ -3,7 +3,7 @@ name = "evo"
 version = "0.1.0"
 edition = "2021"
 description = "EVO - self-improving AI agent runtime (Rust implementation of the EVO architecture blueprint)"
-license = "MIT"
+license = "Apache-2.0"
 
 [lib]
 name = "evo"
