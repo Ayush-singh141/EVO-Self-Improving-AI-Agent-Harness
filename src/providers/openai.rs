@@ -114,6 +114,21 @@ impl Provider for OpenAiCompat {
         if let Some(t) = req.temperature {
             body["temperature"] = json!(t);
         }
+        if let Some(effort) = req.effort.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+            match self.label.as_str() {
+                // OpenRouter and Ollama use the OpenAI-style reasoning object.
+                "openrouter" | "ollama" => {
+                    body["reasoning"] = json!({"effort": effort});
+                }
+                "openai" => {
+                    let levels = crate::effort::levels_for("openai", model);
+                    if let Some(level) = crate::effort::pick_nearest(effort, &levels) {
+                        body["reasoning_effort"] = json!(level);
+                    }
+                }
+                _ => {}
+            }
+        }
 
         let url = format!("{}/chat/completions", self.base_url);
         let rb = self.client.post(&url).json(&body);
@@ -149,7 +164,7 @@ impl Provider for OpenAiCompat {
                     _ => json!({}),
                 };
                 if !name.is_empty() {
-                    tool_calls.push(ToolCall { id, name, arguments });
+                    tool_calls.push(ToolCall { id, name, arguments, thought_signature: None });
                 }
             }
         }

@@ -481,6 +481,23 @@ async fn change_provider_chat(agent: &mut Agent, cfg: &mut Config, dir: &Path) -
     }
     let mut new_cfg = cfg.clone();
     new_cfg.provider = provider.clone();
+    // Effort is model-specific. Reset it when the new model does not support the level.
+    let new_model = new_cfg.model(&provider);
+    let skip_effort_check = provider == "openrouter" && new_model.trim().is_empty();
+    if !new_cfg.effort.is_empty() && !skip_effort_check {
+        let supported = evo::effort::resolve(&new_cfg, dir, &provider, &new_model)
+            .await
+            .unwrap_or_default();
+        if !supported.iter().any(|l| l == &new_cfg.effort) {
+            println!(
+                "  {} effort '{}' is not supported by {}; reset to default",
+                ui::warn("⚠"),
+                new_cfg.effort,
+                if new_model.trim().is_empty() { provider.as_str() } else { new_model.as_str() }
+            );
+            new_cfg.effort.clear();
+        }
+    }
     match agent.apply_config(new_cfg.clone()).await {
         Ok(()) => {
             new_cfg.save(dir)?;
@@ -495,6 +512,7 @@ async fn change_provider_chat(agent: &mut Agent, cfg: &mut Config, dir: &Path) -
             if !models.is_empty() {
                 println!("  {} {}", ui::dim("models"), ui::dim(&models));
             }
+            println!("  {}", ui::dim("use /models to choose another model"));
         }
         Err(e) => {
             println!(
@@ -505,6 +523,215 @@ async fn change_provider_chat(agent: &mut Agent, cfg: &mut Config, dir: &Path) -
             );
         }
     }
+    Ok(())
+}
+
+/// `/models` chat command: list models for the current provider and switch model.
+async fn models_chat(agent: &mut Agent, cfg: &mut Config, dir: &Path, arg: &str) -> Result<()> {
+    let provider = cfg.provider.clone();
+    let current = cfg.model(&provider);
+    let current_label = if current.trim().is_empty() { "(auto)".to_string() } else { current.clone() };
+    let arg = arg.trim();
+    let models = if arg.is_empty() {
+        print!("  {} Loading models for {}... ", ui::dim("…"), provider);
+        let _ = std::io::stdout().flush();
+        router::fetch_provider_models(cfg, dir, &provider).await?
+    } else {
+        router::fetch_provider_models(cfg, dir, &provider).await?
+    };
+    if models.is_empty() {
+        println!("no models returned by {}", provider);
+        return Ok(());
+    }
+    let shown = models.len().min(40);
+    let pick = if arg.is_empty() {
+        println!("{} available · current: {}", models.len(), ui::accent(&current_label));
+        for (i, m) in models.iter().take(shown).enumerate() {
+            let mark = if *m == current { "  (current)" } else { "" };
+            println!("    {}. {}{}", i + 1, m, mark);
+        }
+        if models.len() > shown {
+            println!(
+                "    … and {} more; type a full model name, or: /models <name>",
+                models.len() - shown
+            );
+        }
+        if current.trim().is_empty() && provider == "openrouter" {
+            println!("    {}", ui::dim("current: (auto) — EVO picks a model from this list"));
+        }
+        print!("  Model number or name (empty keeps current): ");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        let n = std::io::stdin().read_line(&mut line)?;
+        if n == 0 {
+            return Ok(());
+        }
+        line.trim().to_string()
+    } else {
+        arg.to_string()
+    };
+    if pick.is_empty() {
+        return Ok(());
+    }
+    let chosen = if let Ok(idx) = pick.parse::<usize>() {
+        if arg.is_empty() && idx >= 1 && idx <= shown {
+            Some(models[idx - 1].clone())
+        } else {
+            None
+        }
+    } else {
+        models.iter().find(|m| m.as_str() == pick).cloned()
+    };
+    let chosen = match chosen {
+        Some(m) => m,
+        None => {
+            println!(
+                "  {} Unknown model '{}' for {}. Nothing changed.",
+                ui::warn("⚠"),
+                pick,
+                provider
+            );
+            return Ok(());
+        }
+    };
+    if chosen == current {
+        println!("  {} {} already uses {}", ui::ok("✔"), provider, ui::accent(&chosen));
+        return Ok(());
+    }
+    let mut new_cfg = cfg.clone();
+    if let Some(c) = new_cfg.provider_cfg_mut(&provider) {
+        c.model = chosen.clone();
+    }
+    if !new_cfg.effort.is_empty() {
+        let supported = evo::effort::resolve(&new_cfg, dir, &provider, &chosen)
+            .await
+            .unwrap_or_default();
+        if !supported.iter().any(|l| l == &new_cfg.effort) {
+            println!(
+                "  {} effort '{}' is not supported by {}; reset to default",
+                ui::warn("⚠"),
+                new_cfg.effort,
+                chosen
+            );
+            new_cfg.effort.clear();
+        }
+    }
+    match agent.apply_config(new_cfg.clone()).await {
+        Ok(()) => {
+            new_cfg.save(dir)?;
+            *cfg = new_cfg;
+            println!(
+                "  {} switched model to {} for {}",
+                ui::ok("✔"),
+                ui::accent(&chosen),
+                provider
+            );
+        }
+        Err(e) => {
+            println!("  {} could not switch model: {:#}", ui::err("✘"), e);
+        }
+    }
+    Ok(())
+}
+
+fn active_model_for(cfg: &Config, agent: &Agent, provider: &str) -> String {
+    let m = cfg.model(provider);
+    if !m.trim().is_empty() {
+        return m;
+    }
+    if provider == "openrouter" {
+        if let Some(r) = agent.router.as_ref() {
+            if let Some(route) = r.routes.iter().find(|rt| rt.provider_name == "openrouter") {
+                if let Some(first) = route.candidates.first() {
+                    return first.clone();
+                }
+            }
+        }
+    }
+    m
+}
+
+/// `/effort` chat command: show or set the thinking effort for the active model.
+async fn effort_chat(agent: &mut Agent, cfg: &mut Config, dir: &Path, arg: &str) -> Result<()> {
+    let provider = cfg.provider.clone();
+    let model = active_model_for(cfg, agent, &provider);
+    let supported = evo::effort::resolve(cfg, dir, &provider, &model).await?;
+    let model_label = if model.trim().is_empty() { "(auto)".to_string() } else { model.clone() };
+    let arg = arg.trim();
+    if arg.is_empty() {
+        println!(
+            "  {} {} model {} · effort",
+            ui::dim("✻"),
+            ui::accent(&provider),
+            ui::dim(&model_label)
+        );
+        if supported.is_empty() {
+            println!(
+                "  {} effort is not available for this model.",
+                ui::warn("⚠")
+            );
+            if !cfg.effort.is_empty() {
+                println!(
+                    "  {}",
+                    ui::dim(&format!(
+                        "saved effort '{}' is ignored for this model; /effort default clears it",
+                        cfg.effort
+                    ))
+                );
+            }
+            return Ok(());
+        }
+        let current = if cfg.effort.is_empty() { "default".to_string() } else { cfg.effort.clone() };
+        println!("  current  {}", ui::accent(&current));
+        let levels: Vec<String> = supported
+            .iter()
+            .map(|l| if *l == current { format!("{} (current)", l) } else { l.clone() })
+            .collect();
+        println!("  levels   {}", levels.join(", "));
+        println!(
+            "  {}",
+            ui::dim("usage: /effort <level>  ·  /effort default (use the model default)")
+        );
+        return Ok(());
+    }
+    if matches!(arg.to_lowercase().as_str(), "default" | "auto" | "off" | "reset" | "clear") {
+        cfg.effort.clear();
+        agent.cfg.effort.clear();
+        cfg.save(dir)?;
+        println!("  {} effort reset to the model default", ui::ok("✔"));
+        return Ok(());
+    }
+    if supported.is_empty() {
+        println!(
+            "  {} effort is not supported by {} model {}. Nothing changed.",
+            ui::warn("⚠"),
+            provider,
+            model_label
+        );
+        return Ok(());
+    }
+    let wanted = arg.to_lowercase();
+    if !supported.iter().any(|l| l == &wanted) {
+        println!(
+            "  {} '{}' is not supported by {} model {}. Valid levels: {}",
+            ui::warn("⚠"),
+            arg,
+            provider,
+            model_label,
+            supported.join(", ")
+        );
+        return Ok(());
+    }
+    cfg.effort = wanted.clone();
+    agent.cfg.effort = wanted.clone();
+    cfg.save(dir)?;
+    println!(
+        "  {} effort set to {} for {} · {}",
+        ui::ok("✔"),
+        ui::accent(&wanted),
+        provider,
+        model_label
+    );
     Ok(())
 }
 
@@ -639,7 +866,19 @@ async fn run(cli: Cli, dir: &Path) -> Result<()> {
         Commands::Models { provider, free, tools_only, limit } => {
             let cfg = Config::load(dir)?;
             if provider != "openrouter" {
-                bail!("model catalog listing is only implemented for 'openrouter'");
+                let ids = router::fetch_provider_models(&cfg, dir, &provider).await?;
+                let current = cfg.model(&provider);
+                println!(
+                    "{} models for {} (configured: {})",
+                    ids.len(),
+                    provider,
+                    if current.is_empty() { "(auto)" } else { current.as_str() }
+                );
+                for id in ids.iter().take(limit) {
+                    let mark = if *id == current { "  (current)" } else { "" };
+                    println!("{}{}", id, mark);
+                }
+                return Ok(());
             }
             let p = &cfg.openrouter;
             let client = http_client(60)?;
@@ -726,6 +965,7 @@ async fn run(cli: Cli, dir: &Path) -> Result<()> {
         }
         Commands::Chat { yes, resume } => {
             let mut cfg = Config::load(dir)?;
+            ui::load_history(&dir.join("history.txt"));
             let learning = cfg.learning_enabled;
             let opts = AgentOptions {
                 auto_approve: yes,
@@ -803,6 +1043,20 @@ async fn run(cli: Cli, dir: &Path) -> Result<()> {
                 }
                 if line == "/change-provider" {
                     if let Err(e) = change_provider_chat(&mut agent, &mut cfg, dir).await {
+                        println!("  {} {:#}", ui::err("✘"), e);
+                    }
+                    continue;
+                }
+                if line == "/models" || line.starts_with("/models ") {
+                    let arg = line["/models".len()..].trim().to_string();
+                    if let Err(e) = models_chat(&mut agent, &mut cfg, dir, &arg).await {
+                        println!("  {} {:#}", ui::err("✘"), e);
+                    }
+                    continue;
+                }
+                if line == "/effort" || line.starts_with("/effort ") {
+                    let arg = line["/effort".len()..].trim().to_string();
+                    if let Err(e) = effort_chat(&mut agent, &mut cfg, dir, &arg).await {
                         println!("  {} {:#}", ui::err("✘"), e);
                     }
                     continue;

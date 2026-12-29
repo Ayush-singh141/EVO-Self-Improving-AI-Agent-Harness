@@ -110,6 +110,12 @@ impl Provider for AnthropicProvider {
         if let Some(t) = req.temperature {
             body["temperature"] = json!(t);
         }
+        if let Some(effort) = req.effort.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+            let levels = crate::effort::levels_for("anthropic", model);
+            if let Some(level) = crate::effort::pick_nearest(effort, &levels) {
+                body["output_config"] = json!({"effort": level});
+            }
+        }
 
         let url = format!("{}/v1/messages", self.base_url);
         let resp = self
@@ -138,6 +144,7 @@ impl Provider for AnthropicProvider {
                             id: b["id"].as_str().unwrap_or_default().to_string(),
                             name: b["name"].as_str().unwrap_or_default().to_string(),
                             arguments: b["input"].clone(),
+                            thought_signature: None,
                         });
                     }
                     _ => {}

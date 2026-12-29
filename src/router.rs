@@ -168,6 +168,148 @@ pub async fn build_route(cfg: &Config, dir: &Path, name: &str) -> Result<Route> 
     }
 }
 
+/// Delay before one retry: use the provider's own wait hint when it gives one
+/// (Gemini says "Please retry in 11.8s"), capped at 65 seconds.
+fn retry_delay(e: &anyhow::Error) -> Duration {
+    let msg = format!("{:#}", e);
+    if let Some(pos) = msg.find("retry in ") {
+        let rest = &msg[pos + 9..];
+        let num: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.')
+            .collect();
+        if let Ok(secs) = num.parse::<f64>() {
+            return Duration::from_secs_f64(secs.clamp(1.0, 65.0) + 0.5);
+        }
+    }
+    Duration::from_millis(1200)
+}
+
+/// Fetch the valid chat model IDs for a provider from its own model-list API.
+///
+/// No inference calls are made here, so this does not use model tokens.
+pub async fn fetch_provider_models(cfg: &Config, dir: &Path, name: &str) -> Result<Vec<String>> {
+    let pcfg = cfg
+        .provider_cfg(name)
+        .ok_or_else(|| anyhow!("unknown provider '{}'", name))?;
+    let key = cfg.api_key(dir, name).unwrap_or_default();
+    if name != "ollama" && key.trim().is_empty() {
+        bail!("no API key for provider '{}'. Run: evo config set-key {} <key>", name, name);
+    }
+    let client = http_client(pcfg.timeout_seconds)?;
+    let base = pcfg.base_url.trim_end_matches('/');
+    let mut models: Vec<String> = Vec::new();
+    match name {
+        "openrouter" => {
+            let catalog = openrouter::fetch_models(&client, base).await?;
+            let free_only = pcfg.model_mode.eq_ignore_ascii_case("free");
+            models = catalog
+                .into_iter()
+                .filter(|m| m.supports_tools && (!free_only || m.is_free()))
+                .map(|m| m.id)
+                .collect();
+        }
+        "openai" => {
+            let resp = client.get(format!("{}/models", base)).bearer_auth(&key).send().await?;
+            let parsed = crate::providers::read_response(resp).await?;
+            for m in parsed["data"].as_array().cloned().unwrap_or_default() {
+                let id = m["id"].as_str().unwrap_or_default().to_string();
+                let lower = id.to_lowercase();
+                let non_chat = lower.contains("embed")
+                    || lower.contains("whisper")
+                    || lower.contains("tts")
+                    || lower.contains("dall-e")
+                    || lower.contains("moderation")
+                    || lower.contains("audio")
+                    || lower.contains("image")
+                    || lower.contains("realtime")
+                    || lower.contains("transcribe")
+                    || lower.contains("search");
+                if !id.is_empty() && !non_chat {
+                    models.push(id);
+                }
+            }
+        }
+        "anthropic" => {
+            let mut after: Option<String> = None;
+            for _ in 0..10 {
+                let mut url = format!("{}/v1/models?limit=1000", base);
+                if let Some(a) = &after {
+                    url.push_str(&format!("&after_id={}", a));
+                }
+                let resp = client
+                    .get(&url)
+                    .header("x-api-key", &key)
+                    .header("anthropic-version", "2023-06-01")
+                    .send()
+                    .await?;
+                let parsed = crate::providers::read_response(resp).await?;
+                for m in parsed["data"].as_array().cloned().unwrap_or_default() {
+                    let id = m["id"].as_str().unwrap_or_default().to_string();
+                    if !id.is_empty() {
+                        models.push(id);
+                    }
+                }
+                let more = parsed["has_more"].as_bool().unwrap_or(false);
+                let last = parsed["last_id"].as_str().map(|s| s.to_string());
+                match (more, last) {
+                    (true, Some(l)) if !l.is_empty() => after = Some(l),
+                    _ => break,
+                }
+            }
+        }
+        "gemini" => {
+            let mut token: Option<String> = None;
+            for _ in 0..10 {
+                let mut url = format!("{}/v1beta/models?pageSize=1000", base);
+                if let Some(t) = &token {
+                    url.push_str(&format!("&pageToken={}", t));
+                }
+                let resp = client.get(&url).header("x-goog-api-key", &key).send().await?;
+                let parsed = crate::providers::read_response(resp).await?;
+                for m in parsed["models"].as_array().cloned().unwrap_or_default() {
+                    let can_generate = m["supportedGenerationMethods"]
+                        .as_array()
+                        .map(|a| a.iter().any(|v| v.as_str() == Some("generateContent")))
+                        .unwrap_or(false);
+                    let id = m["name"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .trim_start_matches("models/")
+                        .to_string();
+                    let lower = id.to_lowercase();
+                    let non_chat = lower.contains("tts")
+                        || lower.contains("transcribe")
+                        || lower.contains("embedding")
+                        || lower.contains("nano-banana")
+                        || lower.contains("-image");
+                    if can_generate && !id.is_empty() && !non_chat {
+                        models.push(id);
+                    }
+                }
+                match parsed["nextPageToken"].as_str() {
+                    Some(t) if !t.is_empty() => token = Some(t.to_string()),
+                    _ => break,
+                }
+            }
+        }
+        "ollama" => {
+            let resp = client.get(format!("{}/models", base)).send().await?;
+            let parsed = crate::providers::read_response(resp).await?;
+            for m in parsed["data"].as_array().cloned().unwrap_or_default() {
+                let id = m["id"].as_str().unwrap_or_default().to_string();
+                if !id.is_empty() {
+                    models.push(id);
+                }
+            }
+        }
+        other => bail!("unknown provider '{}'", other),
+    }
+    models.sort();
+    models.dedup();
+    Ok(models)
+}
+
 impl Router {
     pub async fn from_config(cfg: &Config, dir: &Path) -> Result<Router> {
         let primary = build_route(cfg, dir, &cfg.provider).await?;
@@ -218,7 +360,7 @@ impl Router {
                                 .unwrap_or(false);
                             let msg = format!("{}:{} -> {}", route.provider_name, model, e);
                             if retryable && attempt == 1 {
-                                tokio::time::sleep(Duration::from_millis(1200)).await;
+                                tokio::time::sleep(retry_delay(&e)).await;
                                 continue;
                             }
                             // Auth errors will not be fixed by switching models.

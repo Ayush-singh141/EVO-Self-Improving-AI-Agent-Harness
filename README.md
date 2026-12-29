@@ -146,7 +146,7 @@ evo status
 evo chat
 ```
 
-You can switch provider, model mode and API key inside the chat with `/change-provider`. No need to restart.
+You can switch provider and API key inside the chat with `/change-provider`. Use `/models` to list models for the current provider and pick another one. No need to restart.
 
 ## Using EVO
 
@@ -165,7 +165,9 @@ Type `/` to see live suggestions, or use `/help` inside the chat.
 
 | Command | What it does |
 | --- | --- |
-| `/change-provider` | Switch provider and set its API key. |
+| `/change-provider` | Switch provider and set its API key. No model change. |
+| `/models` | List models for the current provider and switch to another model. |
+| `/effort` | Show or set the thinking effort for the current model. Works only on models that support it. |
 | `/yes` | Turn auto-approve for tools on or off. |
 | `/clear` | Clear the screen and the chat history. |
 | `/help` | Show the command list. |

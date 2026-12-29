@@ -377,10 +377,14 @@ pub fn chat_header(session: &str, auto_approve: bool, resume: Option<(usize, Str
         info_row(
             "commands",
             &format!(
-                "{} {} {} {} {} {}",
+                "{} {} {} {} {} {} {} {} {} {}",
                 accent("/help"),
                 dim("·"),
                 accent("/change-provider"),
+                dim("·"),
+                accent("/models"),
+                dim("·"),
+                accent("/effort"),
                 dim("·"),
                 accent("/clear"),
                 dim("· /exit")
@@ -394,6 +398,8 @@ pub fn chat_header(session: &str, auto_approve: bool, resume: Option<(usize, Str
 pub const COMMANDS: &[(&str, &str)] = &[
     ("/yes", "toggle auto-approve for tools"),
     ("/change-provider", "switch provider and API key"),
+    ("/models", "list and switch models for the current provider"),
+    ("/effort", "set thinking effort for the current model"),
     ("/help", "show this help"),
     ("/clear", "clear the screen and chat history"),
     ("/exit", "quit EVO (also /quit)"),
@@ -545,8 +551,66 @@ fn next_key() -> u16 {
     unsafe { _getwch() }
 }
 
-/// Read one chat line. On a real Windows console the input is edited in place and
-/// typing `/` shows the matching slash commands below the prompt.
+// ---------- Prompt history (Up/Down keys) ----------
+
+const HISTORY_MAX: usize = 500;
+
+static HISTORY: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static HISTORY_FILE: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+
+/// Load saved prompts from disk when a chat starts.
+pub fn load_history(path: &std::path::Path) {
+    let entries: Vec<String> = std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let skip = entries.len().saturating_sub(HISTORY_MAX);
+    if let Ok(mut h) = HISTORY.lock() {
+        *h = entries[skip..].to_vec();
+    }
+    if let Ok(mut f) = HISTORY_FILE.lock() {
+        *f = Some(path.to_path_buf());
+    }
+}
+
+fn history_snapshot() -> Vec<String> {
+    HISTORY.lock().map(|h| h.clone()).unwrap_or_default()
+}
+
+/// Save one submitted prompt or slash command for Up/Down recall.
+pub fn record_history(entry: &str) {
+    let line = entry.replace(['\r', '\n'], " ").trim().to_string();
+    if line.is_empty() {
+        return;
+    }
+    if let Ok(mut h) = HISTORY.lock() {
+        if h.last().map(|l| l == &line).unwrap_or(false) {
+            return;
+        }
+        h.push(line.clone());
+        if h.len() > HISTORY_MAX {
+            let drop = h.len() - HISTORY_MAX;
+            h.drain(0..drop);
+        }
+    }
+    if let Ok(f) = HISTORY_FILE.lock() {
+        if let Some(path) = f.as_ref() {
+            use std::io::Write;
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let _ = writeln!(file, "{}", line);
+            }
+        }
+    }
+}
+
+/// Read one chat line. On a real Windows console the input is edited in place,
+/// typing `/` shows the matching slash commands below the prompt, and Up/Down
+/// browse previous prompts and slash commands.
 /// Returns Ok(None) on Ctrl+C or end of input.
 pub fn read_chat_input() -> std::io::Result<Option<String>> {
     let prompt = format!("{} ", accent("❯").bold());
@@ -557,7 +621,9 @@ pub fn read_chat_input() -> std::io::Result<Option<String>> {
         if n == 0 {
             return Ok(None);
         }
-        return Ok(Some(line.trim().to_string()));
+        let trimmed = line.trim().to_string();
+        record_history(&trimmed);
+        return Ok(Some(trimmed));
     }
     #[cfg(windows)]
     {
@@ -565,6 +631,10 @@ pub fn read_chat_input() -> std::io::Result<Option<String>> {
         let mut buf: Vec<char> = Vec::new();
         let mut sel: Option<usize> = None;
         let mut sugg = slash_matches("");
+        // Prompt history state: None = editing the current line.
+        let mut hist_pos: Option<usize> = None;
+        let mut draft: Vec<char> = Vec::new();
+        let mut hist_browse = false;
         draw_input(&prompt, &buf, &sugg, sel);
         loop {
             let w = next_key();
@@ -572,22 +642,52 @@ pub fn read_chat_input() -> std::io::Result<Option<String>> {
                 let code = next_key();
                 match code as u8 {
                     b'H' => {
-                        if !sugg.is_empty() {
+                        if !hist_browse && !sugg.is_empty() {
                             let n = sugg.len();
                             sel = Some(match sel {
                                 Some(s) if s > 0 => s - 1,
                                 Some(_) => n - 1,
                                 None => n - 1,
                             });
+                        } else {
+                            let hist = history_snapshot();
+                            if !hist.is_empty() {
+                                match hist_pos {
+                                    None => {
+                                        draft = buf.clone();
+                                        hist_pos = Some(hist.len() - 1);
+                                    }
+                                    Some(i) if i > 0 => hist_pos = Some(i - 1),
+                                    Some(_) => {}
+                                }
+                                if let Some(i) = hist_pos {
+                                    buf = hist[i].chars().collect();
+                                    sugg = slash_matches(&buf.iter().collect::<String>());
+                                    sel = None;
+                                    hist_browse = true;
+                                }
+                            }
                         }
                     }
                     b'P' => {
-                        if !sugg.is_empty() {
+                        if !hist_browse && !sugg.is_empty() {
                             let n = sugg.len();
                             sel = Some(match sel {
                                 Some(s) if s + 1 < n => s + 1,
                                 _ => 0,
                             });
+                        } else if let Some(i) = hist_pos {
+                            let hist = history_snapshot();
+                            if i + 1 < hist.len() {
+                                hist_pos = Some(i + 1);
+                                buf = hist[i + 1].chars().collect();
+                            } else {
+                                hist_pos = None;
+                                buf = draft.clone();
+                            }
+                            sugg = slash_matches(&buf.iter().collect::<String>());
+                            sel = None;
+                            hist_browse = hist_pos.is_some();
                         }
                     }
                     _ => {}
@@ -600,6 +700,8 @@ pub fn read_chat_input() -> std::io::Result<Option<String>> {
                 if let Some(ch) = char::decode_utf16([w, low]).next().and_then(|r| r.ok()) {
                     buf.push(ch);
                 }
+                hist_pos = None;
+                hist_browse = false;
                 sugg = slash_matches(&buf.iter().collect::<String>());
                 sel = None;
                 draw_input(&prompt, &buf, &sugg, sel);
@@ -617,6 +719,8 @@ pub fn read_chat_input() -> std::io::Result<Option<String>> {
                                 buf = cmd.chars().collect();
                                 sugg = slash_matches(cmd);
                                 sel = None;
+                                hist_pos = None;
+                                hist_browse = false;
                                 draw_input(&prompt, &buf, &sugg, sel);
                                 continue;
                             }
@@ -624,10 +728,13 @@ pub fn read_chat_input() -> std::io::Result<Option<String>> {
                     }
                     finish_input(&prompt, &buf);
                     let _ = std::io::stdout().flush();
+                    record_history(&trimmed);
                     return Ok(Some(trimmed));
                 }
                 0x08 => {
                     if buf.pop().is_some() {
+                        hist_pos = None;
+                        hist_browse = false;
                         sugg = slash_matches(&buf.iter().collect::<String>());
                         sel = None;
                         draw_input(&prompt, &buf, &sugg, sel);
@@ -638,6 +745,8 @@ pub fn read_chat_input() -> std::io::Result<Option<String>> {
                         buf = cmd.chars().collect();
                         sugg = slash_matches(cmd);
                         sel = None;
+                        hist_pos = None;
+                        hist_browse = false;
                         draw_input(&prompt, &buf, &sugg, sel);
                     }
                 }
@@ -649,6 +758,8 @@ pub fn read_chat_input() -> std::io::Result<Option<String>> {
                 c if c >= 0x20 => {
                     if let Some(ch) = char::from_u32(c as u32) {
                         buf.push(ch);
+                        hist_pos = None;
+                        hist_browse = false;
                         sugg = slash_matches(&buf.iter().collect::<String>());
                         sel = None;
                         draw_input(&prompt, &buf, &sugg, sel);

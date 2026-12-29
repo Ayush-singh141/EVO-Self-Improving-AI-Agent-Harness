@@ -24,6 +24,9 @@ pub struct ToolCall {
     pub id: String,
     pub name: String,
     pub arguments: Value,
+    /// Extra provider state to send back with the call (Gemini thoughtSignature).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_signature: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -88,11 +91,13 @@ pub struct ChatRequest {
     pub tools: Vec<ToolSpec>,
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
+    /// Thinking effort level (minimal, low, medium, high, xhigh, max).
+    pub effort: Option<String>,
 }
 
 impl ChatRequest {
     pub fn simple(messages: Vec<Message>) -> Self {
-        Self { messages, tools: vec![], max_tokens: None, temperature: None }
+        Self { messages, tools: vec![], max_tokens: None, temperature: None, effort: None }
     }
 }
 
@@ -147,11 +152,7 @@ pub async fn read_response(resp: reqwest::Response) -> Result<Value> {
     if !status.is_success() {
         let code = status.as_u16();
         let retryable = code == 408 || code == 429 || status.is_server_error();
-        let mut message = format!("HTTP {}: {}", code, truncate(&text, 600));
-        let lower = text.to_lowercase();
-        if code == 429 && (lower.contains("free-models-per-day") || lower.contains("free model") || lower.contains("quota")) {
-            message.push_str("\nHint: the free daily quota is used up. Wait for the reset, or add credits and run: evo config set openrouter.mode default");
-        }
+        let message = format!("HTTP {}: {}", code, truncate(&text, 600));
         return Err(ProviderError { message, retryable, status: Some(code) }.into());
     }
     serde_json::from_str(&text)

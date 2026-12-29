@@ -2,6 +2,7 @@ pub mod browser;
 pub mod config;
 pub mod db;
 pub mod desktop;
+pub mod effort;
 pub mod eval;
 pub mod learning;
 pub mod mcp;

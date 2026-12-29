@@ -58,6 +58,8 @@ impl Default for McpServerConfig {
 #[serde(default)]
 pub struct Config {
     pub provider: String,
+    /// Thinking effort level (minimal, low, medium, high, xhigh, max). Empty = model default.
+    pub effort: String,
     pub temperature: f32,
     pub max_steps: u32,
     pub task_timeout_seconds: u64,
@@ -109,6 +111,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             provider: "openrouter".into(),
+            effort: String::new(),
             temperature: 0.2,
             max_steps: 30,
             task_timeout_seconds: 900,
@@ -331,6 +334,19 @@ impl Config {
                     if let Some(pcfg) = self.provider_cfg_mut(&p) {
                         pcfg.model = value.to_string();
                     }
+                }
+            }
+            "effort" => {
+                let v = value.trim().to_lowercase();
+                if matches!(v.as_str(), "" | "default" | "auto" | "off" | "reset" | "none") {
+                    self.effort.clear();
+                } else if crate::effort::LEVELS.contains(&v.as_str()) {
+                    self.effort = v;
+                } else {
+                    bail!(
+                        "effort must be one of: {} (or 'default')",
+                        crate::effort::LEVELS.join(", ")
+                    );
                 }
             }
             "temperature" => self.temperature = parse_num(value)?,

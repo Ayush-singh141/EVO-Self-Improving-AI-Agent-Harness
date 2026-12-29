@@ -370,11 +370,13 @@ impl Agent {
                     tool_specs.extend(m.specs());
                 }
             }
+            let effort = self.cfg.effort.trim().to_lowercase();
             let req = ChatRequest {
                 messages,
                 tools: tool_specs,
                 max_tokens: None,
                 temperature: Some(self.cfg.temperature),
+                effort: if effort.is_empty() { None } else { Some(effort) },
             };
 
             let spinner = crate::ui::Spinner::start("Thinking");
