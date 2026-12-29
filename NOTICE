@@ -1,0 +1,38 @@
+EVO
+Copyright 2026 Ayush Singh <ayushsinghgaur2100@gmail.com>
+
+This project is licensed under the Apache License, Version 2.0.
+See the LICENSE file in the root of this repository for the full license text.
+
+You may use, modify, and distribute this software under the terms of that license.
+When you use or share this software, you must follow the rules below.
+
+
+Copyright and license rules
+---------------------------
+
+| Rule | What it means for you |
+| --- | --- |
+| Keep the original copyright notices | You cannot remove the original author's copyright notices. Keep the copyright line above in all copies of the software. |
+| Show your modifications | You must clearly say that you changed the original files. Add a clear note to each file you change. |
+| Include the license | You must give a copy of the Apache License 2.0 to anyone who receives the software or a work based on it. |
+| Keep the NOTICE file | If the project has a NOTICE file, you must keep the applicable notices in your copies and in works based on it. This file is that notice. |
+| Do not claim original code | You cannot say that the original author's code was written by you. Give credit to the original author for the original code. |
+| Do not use trademarks or logos | The license does not give you the right to use the original author's trademarks, name, or logos. You need separate permission for that. |
+| Patent license termination | If you start a patent lawsuit that claims the licensed work or a contribution in it infringes a patent, your patent license for that work ends. |
+
+These rules come from the Apache License 2.0. The full license text in the
+LICENSE file is the legal source. This notice explains it in simple words.
+
+
+Commercial use and credit
+-------------------------
+
+You may use this software for commercial use or sell it, including after you
+modify the code. If you do, you must give clear credit to the original author:
+
+    Ayush Singh
+
+The credit must be visible in the product, the documentation, or both. For
+example, write "Based on EVO by Ayush Singh" in your README, "About" page, or
+product credits. You may not remove this credit or hide it from users.
