@@ -63,6 +63,7 @@ pub fn levels_for(provider: &str, model: &str) -> Vec<String> {
         "gemini" => gemini_levels(m),
         "anthropic" => anthropic_levels(m),
         "openai" => openai_levels(m),
+        "groq" => groq_levels(m),
         _ => Vec::new(),
     }
 }
@@ -193,6 +194,23 @@ fn openai_levels(m: &str) -> Vec<String> {
     }
     if m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4") {
         return subset(&["low", "medium", "high"]);
+    }
+    Vec::new()
+}
+
+fn groq_levels(m: &str) -> Vec<String> {
+    // Groq accepts reasoning_effort only on some models; other values return 400.
+    if m.contains("gpt-oss-safeguard") {
+        return Vec::new();
+    }
+    if m.contains("gpt-oss-20b") || m.contains("gpt-oss-120b") {
+        return subset(&["low", "medium", "high"]);
+    }
+    if m.contains("qwen3.8-27b") {
+        return subset(&["low", "medium", "high"]);
+    }
+    if m.contains("muse-spark-open") {
+        return subset(&["low", "medium", "high", "xhigh"]);
     }
     Vec::new()
 }

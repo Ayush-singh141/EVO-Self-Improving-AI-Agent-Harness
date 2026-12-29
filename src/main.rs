@@ -634,6 +634,148 @@ async fn models_chat(agent: &mut Agent, cfg: &mut Config, dir: &Path, arg: &str)
     Ok(())
 }
 
+async fn openrouter_live_quota(cfg: &Config, dir: &Path) -> Option<serde_json::Value> {
+    let key = cfg.api_key(dir, "openrouter")?;
+    let client = http_client(15).ok()?;
+    let resp = client
+        .get("https://openrouter.ai/api/v1/auth/key")
+        .bearer_auth(key)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json::<serde_json::Value>().await.ok()
+}
+
+/// `/usage` chat command: show current configuration and provider usage.
+async fn usage_chat(agent: &mut Agent, cfg: &mut Config, dir: &Path) -> Result<()> {
+    let provider = cfg.provider.clone();
+    let model = active_model_for(cfg, agent, &provider);
+    let model_label = if model.trim().is_empty() { "(auto)".to_string() } else { model.clone() };
+    let pcfg = cfg.provider_cfg(&provider).cloned().unwrap_or_default();
+    let key_state = if provider == "ollama" {
+        "not needed"
+    } else if cfg.api_key(dir, &provider).is_some() {
+        "set"
+    } else {
+        "missing"
+    };
+    let effort = if cfg.effort.is_empty() { "default".to_string() } else { cfg.effort.clone() };
+    println!();
+    println!(
+        "  {} {} · {} · {}",
+        ui::accent("✻ usage"),
+        ui::accent(&provider),
+        model_label,
+        ui::dim(&format!("effort {}", effort))
+    );
+    println!("  {}", ui::dim("configuration"));
+    println!("    {:<12} {}", "provider", provider);
+    println!("    {:<12} {}", "model", model_label);
+    println!("    {:<12} {}", "effort", effort);
+    println!("    {:<12} {}", "api key", key_state);
+    println!("    {:<12} {}", "base url", pcfg.base_url);
+    println!("    {:<12} {}", "workspace", agent.workspace.display());
+    println!("    {:<12} {}", "data dir", dir.display());
+    println!("    {:<12} temperature {} · max steps {}", "limits", cfg.temperature, cfg.max_steps);
+    println!(
+        "    {:<12} approvals {} · auto-compact {} · learning {}",
+        "features",
+        if cfg.require_approval { "on" } else { "off" },
+        if cfg.auto_compact { "on" } else { "off" },
+        if cfg.learning_enabled { "on" } else { "off" }
+    );
+    println!(
+        "    {:<12} {} · image {} · network {}",
+        "sandbox", cfg.sandbox, cfg.sandbox_image, cfg.sandbox_network
+    );
+    println!(
+        "    {:<12} {} · embeddings {}",
+        "memory",
+        cfg.vector_store,
+        if cfg.embedding_provider.is_empty() {
+            "local".to_string()
+        } else {
+            format!("{} / {}", cfg.embedding_provider, cfg.embedding_model)
+        }
+    );
+    println!(
+        "    {:<12} {}",
+        "fallback",
+        if cfg.fallback_providers.is_empty() {
+            "(none)".to_string()
+        } else {
+            cfg.fallback_providers.join(", ")
+        }
+    );
+
+    let store = Store::open(&config::db_path(dir))?;
+    let today = chrono::Utc::now().format("%Y-%m-%dT00:00:00").to_string();
+    let day = store.usage_totals(&provider, Some(&today))?;
+    let all = store.usage_totals(&provider, None)?;
+    let fmt_totals = |t: &evo::db::UsageTotals| {
+        format!(
+            "{} calls · {} in + {} out = {} tokens",
+            t.requests, t.prompt_tokens, t.completion_tokens, t.total_tokens
+        )
+    };
+    println!("  {}", ui::dim(&format!("usage for {} (tracked by EVO)", provider)));
+    println!("    {:<12} {}", "today", fmt_totals(&day));
+    println!("    {:<12} {}", "all time", fmt_totals(&all));
+    if all.requests > 0 {
+        println!("    {}", ui::dim("by model"));
+        for m in store.usage_by_model(&provider, None)?.into_iter().take(8) {
+            println!(
+                "      {:<36} {:>6} calls   {:>10} tokens",
+                m.model, m.requests, m.total_tokens
+            );
+        }
+    } else {
+        println!(
+            "    {}",
+            ui::dim("no model calls recorded yet; tracking starts with the next model call")
+        );
+    }
+    println!(
+        "    {}",
+        ui::dim("tokens = units of text the model reads (in) and writes (out)")
+    );
+
+    if provider == "openrouter" {
+        println!("  {}", ui::dim("openrouter live quota"));
+        match openrouter_live_quota(cfg, dir).await {
+            Some(v) => {
+                let d = &v["data"];
+                if let Some(f) = d.get("free_model_daily_requests").filter(|f| f.is_object()) {
+                    println!(
+                        "    free requests today  {} used · {} limit · {} left",
+                        f["used"], f["limit"], f["remaining"]
+                    );
+                }
+                if let Some(u) = d.get("usage").and_then(|x| x.as_f64()) {
+                    let limit = d.get("limit").and_then(|x| x.as_f64());
+                    let remaining = d.get("limit_remaining").and_then(|x| x.as_f64());
+                    let tail = match (limit, remaining) {
+                        (Some(l), Some(r)) => format!(" · limit ${:.2} · remaining ${:.2}", l, r),
+                        _ => String::new(),
+                    };
+                    println!("    key usage            ${:.4}{}", u, tail);
+                }
+            }
+            None => println!("    {}", ui::dim("could not read live quota from OpenRouter")),
+        }
+    } else if provider != "ollama" {
+        println!(
+            "  {}",
+            ui::dim("live quota is shown only for OpenRouter; usage above is tracked locally by EVO")
+        );
+    }
+    println!();
+    Ok(())
+}
+
 fn active_model_for(cfg: &Config, agent: &Agent, provider: &str) -> String {
     let m = cfg.model(provider);
     if !m.trim().is_empty() {
@@ -1057,6 +1199,12 @@ async fn run(cli: Cli, dir: &Path) -> Result<()> {
                 if line == "/effort" || line.starts_with("/effort ") {
                     let arg = line["/effort".len()..].trim().to_string();
                     if let Err(e) = effort_chat(&mut agent, &mut cfg, dir, &arg).await {
+                        println!("  {} {:#}", ui::err("✘"), e);
+                    }
+                    continue;
+                }
+                if line == "/usage" {
+                    if let Err(e) = usage_chat(&mut agent, &mut cfg, dir).await {
                         println!("  {} {:#}", ui::err("✘"), e);
                     }
                     continue;

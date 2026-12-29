@@ -179,6 +179,23 @@ pub struct Store {
     pub conn: Connection,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct UsageTotals {
+    pub requests: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct UsageByModel {
+    pub model: String,
+    pub requests: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+}
+
 fn bool_from_i64(v: i64) -> bool {
     v != 0
 }
@@ -310,6 +327,10 @@ CREATE TABLE IF NOT EXISTS embeddings (
 CREATE TABLE IF NOT EXISTS schedules (
   id TEXT PRIMARY KEY, name TEXT, objective TEXT, kind TEXT, spec TEXT, enabled INTEGER DEFAULT 1,
   auto_approve INTEGER DEFAULT 0, last_run TEXT, next_run TEXT, created_at TEXT, updated_at TEXT
+);
+CREATE TABLE IF NOT EXISTS usage_events (
+  id TEXT PRIMARY KEY, provider TEXT, model TEXT, prompt_tokens INTEGER, completion_tokens INTEGER,
+  total_tokens INTEGER, created_at TEXT
 );
 "#,
         )?;
@@ -571,6 +592,74 @@ CREATE TABLE IF NOT EXISTS schedules (
             params![new_id("model"), provider, model, mode, now()],
         )?;
         Ok(())
+    }
+
+    // ---------- model token usage ----------
+    pub fn record_usage(&self, provider: &str, model: &str, prompt_tokens: u64, completion_tokens: u64) -> Result<()> {
+        let total = prompt_tokens + completion_tokens;
+        self.conn.execute(
+            "INSERT INTO usage_events (id, provider, model, prompt_tokens, completion_tokens, total_tokens, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![
+                new_id("use"),
+                provider,
+                model,
+                prompt_tokens as i64,
+                completion_tokens as i64,
+                total as i64,
+                now()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn usage_totals(&self, provider: &str, since: Option<&str>) -> Result<UsageTotals> {
+        let (requests, prompt_tokens, completion_tokens, total_tokens): (i64, i64, i64, i64) = match since {
+            Some(s) => self.conn.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0), COALESCE(SUM(total_tokens),0) FROM usage_events WHERE provider=?1 AND created_at >= ?2",
+                params![provider, s],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?,
+            None => self.conn.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0), COALESCE(SUM(total_tokens),0) FROM usage_events WHERE provider=?1",
+                params![provider],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?,
+        };
+        Ok(UsageTotals {
+            requests: requests.max(0) as u64,
+            prompt_tokens: prompt_tokens.max(0) as u64,
+            completion_tokens: completion_tokens.max(0) as u64,
+            total_tokens: total_tokens.max(0) as u64,
+        })
+    }
+
+    pub fn usage_by_model(&self, provider: &str, since: Option<&str>) -> Result<Vec<UsageByModel>> {
+        fn row_to_usage(r: &Row<'_>) -> rusqlite::Result<UsageByModel> {
+            Ok(UsageByModel {
+                model: r.get(0)?,
+                requests: r.get::<_, i64>(1)?.max(0) as u64,
+                prompt_tokens: r.get::<_, i64>(2)?.max(0) as u64,
+                completion_tokens: r.get::<_, i64>(3)?.max(0) as u64,
+                total_tokens: r.get::<_, i64>(4)?.max(0) as u64,
+            })
+        }
+        let rows: Vec<UsageByModel> = match since {
+            Some(s) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT model, COUNT(*), COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0), COALESCE(SUM(total_tokens),0) FROM usage_events WHERE provider=?1 AND created_at >= ?2 GROUP BY model ORDER BY SUM(total_tokens) DESC, COUNT(*) DESC",
+                )?;
+                let mapped = stmt.query_map(params![provider, s], row_to_usage)?;
+                mapped.collect::<std::result::Result<Vec<_>, _>>()?
+            }
+            None => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT model, COUNT(*), COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0), COALESCE(SUM(total_tokens),0) FROM usage_events WHERE provider=?1 GROUP BY model ORDER BY SUM(total_tokens) DESC, COUNT(*) DESC",
+                )?;
+                let mapped = stmt.query_map(params![provider], row_to_usage)?;
+                mapped.collect::<std::result::Result<Vec<_>, _>>()?
+            }
+        };
+        Ok(rows)
     }
 
     // ---------- episodic / semantic memory ----------

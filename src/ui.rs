@@ -377,7 +377,7 @@ pub fn chat_header(session: &str, auto_approve: bool, resume: Option<(usize, Str
         info_row(
             "commands",
             &format!(
-                "{} {} {} {} {} {} {} {} {} {}",
+                "{} {} {} {} {} {} {} {} {} {} {} {}",
                 accent("/help"),
                 dim("·"),
                 accent("/change-provider"),
@@ -385,6 +385,8 @@ pub fn chat_header(session: &str, auto_approve: bool, resume: Option<(usize, Str
                 accent("/models"),
                 dim("·"),
                 accent("/effort"),
+                dim("·"),
+                accent("/usage"),
                 dim("·"),
                 accent("/clear"),
                 dim("· /exit")
@@ -400,6 +402,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/change-provider", "switch provider and API key"),
     ("/models", "list and switch models for the current provider"),
     ("/effort", "set thinking effort for the current model"),
+    ("/usage", "show configuration and provider usage"),
     ("/help", "show this help"),
     ("/clear", "clear the screen and chat history"),
     ("/exit", "quit EVO (also /quit)"),

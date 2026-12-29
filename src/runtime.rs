@@ -400,6 +400,13 @@ impl Agent {
                 .map(|c| c.model_mode.clone())
                 .unwrap_or_default();
             with_store(&self.store, |s| s.log_model_config(&prov, &model, &mode))?;
+            if let Some(u) = &resp.usage {
+                if u.prompt_tokens > 0 || u.completion_tokens > 0 {
+                    let _ = with_store(&self.store, |s| {
+                        s.record_usage(&prov, &model, u.prompt_tokens, u.completion_tokens)
+                    });
+                }
+            }
 
             let assistant = Message {
                 role: Role::Assistant,

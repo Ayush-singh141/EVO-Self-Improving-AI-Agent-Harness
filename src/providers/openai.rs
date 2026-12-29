@@ -3,7 +3,28 @@ use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
-/// OpenAI-compatible chat completions adapter. Used for OpenAI, OpenRouter and Ollama (/v1).
+/// Remove `...` reasoning text that Groq models may put in the answer.
+fn strip_think_tags(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    const OPEN: &str = "<think>";
+    const CLOSE: &str = "</think>";
+    loop {
+        if let Some(start) = rest.find(OPEN) {
+            out.push_str(&rest[..start]);
+            let after = &rest[start + OPEN.len()..];
+            match after.find(CLOSE) {
+                Some(end) => rest = &after[end + CLOSE.len()..],
+                None => return out.trim().to_string(),
+            }
+        } else {
+            out.push_str(rest);
+            return out.trim().to_string();
+        }
+    }
+}
+
+/// OpenAI-compatible chat completions adapter. Used for OpenAI, OpenRouter, Groq and Ollama (/v1).
 pub struct OpenAiCompat {
     label: String,
     client: reqwest::Client,
@@ -120,8 +141,8 @@ impl Provider for OpenAiCompat {
                 "openrouter" | "ollama" => {
                     body["reasoning"] = json!({"effort": effort});
                 }
-                "openai" => {
-                    let levels = crate::effort::levels_for("openai", model);
+                "openai" | "groq" => {
+                    let levels = crate::effort::levels_for(self.label.as_str(), model);
                     if let Some(level) = crate::effort::pick_nearest(effort, &levels) {
                         body["reasoning_effort"] = json!(level);
                     }
@@ -151,6 +172,7 @@ impl Provider for OpenAiCompat {
                         .join("")
                 })
             })
+            .map(|s| if self.label == "groq" { strip_think_tags(&s) } else { s })
             .filter(|s| !s.trim().is_empty());
 
         let mut tool_calls = Vec::new();

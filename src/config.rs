@@ -104,6 +104,7 @@ pub struct Config {
     pub openai: ProviderConfig,
     pub anthropic: ProviderConfig,
     pub gemini: ProviderConfig,
+    pub groq: ProviderConfig,
     pub ollama: ProviderConfig,
 }
 
@@ -190,6 +191,14 @@ impl Default for Config {
                 timeout_seconds: 120,
                 ..Default::default()
             },
+            groq: ProviderConfig {
+                api_key_env: "GROQ_API_KEY".into(),
+                base_url: "https://api.groq.com/openai/v1".into(),
+                model: "openai/gpt-oss-120b".into(),
+                model_mode: "default".into(),
+                timeout_seconds: 120,
+                ..Default::default()
+            },
             ollama: ProviderConfig {
                 api_key_env: "OLLAMA_API_KEY".into(),
                 base_url: "http://localhost:11434/v1".into(),
@@ -202,7 +211,7 @@ impl Default for Config {
     }
 }
 
-pub const PROVIDER_NAMES: [&str; 5] = ["openrouter", "openai", "anthropic", "gemini", "ollama"];
+pub const PROVIDER_NAMES: [&str; 6] = ["openrouter", "openai", "anthropic", "gemini", "groq", "ollama"];
 
 
 impl Config {
@@ -237,6 +246,7 @@ impl Config {
             "openai" => Some(&self.openai),
             "anthropic" => Some(&self.anthropic),
             "gemini" => Some(&self.gemini),
+            "groq" => Some(&self.groq),
             "ollama" => Some(&self.ollama),
             _ => None,
         }
@@ -248,6 +258,7 @@ impl Config {
             "openai" => Some(&mut self.openai),
             "anthropic" => Some(&mut self.anthropic),
             "gemini" => Some(&mut self.gemini),
+            "groq" => Some(&mut self.groq),
             "ollama" => Some(&mut self.ollama),
             _ => None,
         }

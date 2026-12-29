@@ -113,6 +113,28 @@ pub async fn build_route(cfg: &Config, dir: &Path, name: &str) -> Result<Route> 
                 pcfg,
             })
         }
+        "groq" => {
+            if pcfg.model.trim().is_empty() {
+                bail!("no model configured for groq. Run: evo models --provider groq");
+            }
+            let provider: Arc<dyn Provider> = Arc::new(OpenAiCompat::new(
+                "groq",
+                client,
+                &pcfg.base_url,
+                key.clone(),
+                None,
+                None,
+            ));
+            Ok(Route {
+                provider,
+                provider_name: name.to_string(),
+                candidates: vec![pcfg.model.clone()],
+                mode: "default".into(),
+                api_key: key,
+                base_url: pcfg.base_url.clone(),
+                pcfg,
+            })
+        }
         "ollama" => {
             let provider: Arc<dyn Provider> = Arc::new(OpenAiCompat::new(
                 "ollama",
@@ -172,8 +194,13 @@ pub async fn build_route(cfg: &Config, dir: &Path, name: &str) -> Result<Route> 
 /// (Gemini says "Please retry in 11.8s"), capped at 65 seconds.
 fn retry_delay(e: &anyhow::Error) -> Duration {
     let msg = format!("{:#}", e);
-    if let Some(pos) = msg.find("retry in ") {
-        let rest = &msg[pos + 9..];
+    // Gemini: "Please retry in 11.8s". Groq: "Please try again in 6s".
+    let start = msg
+        .find("retry in ")
+        .map(|p| p + "retry in ".len())
+        .or_else(|| msg.find("again in ").map(|p| p + "again in ".len()));
+    if let Some(pos) = start {
+        let rest = &msg[pos..];
         let num: String = rest
             .chars()
             .take_while(|c| c.is_ascii_digit() || *c == '.')
@@ -209,7 +236,7 @@ pub async fn fetch_provider_models(cfg: &Config, dir: &Path, name: &str) -> Resu
                 .map(|m| m.id)
                 .collect();
         }
-        "openai" => {
+        "openai" | "groq" => {
             let resp = client.get(format!("{}/models", base)).bearer_auth(&key).send().await?;
             let parsed = crate::providers::read_response(resp).await?;
             for m in parsed["data"].as_array().cloned().unwrap_or_default() {
@@ -224,6 +251,8 @@ pub async fn fetch_provider_models(cfg: &Config, dir: &Path, name: &str) -> Resu
                     || lower.contains("image")
                     || lower.contains("realtime")
                     || lower.contains("transcribe")
+                    || lower.contains("prompt-guard")
+                    || lower.contains("orpheus")
                     || lower.contains("search");
                 if !id.is_empty() && !non_chat {
                     models.push(id);

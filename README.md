@@ -110,7 +110,7 @@ This creates the data folder, `config.toml`, the SQLite database and the `worksp
 evo config set-key openrouter sk-or-v1-...
 ```
 
-You can also use an environment variable instead. EVO checks the environment variable first, for example `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` or `OLLAMA_API_KEY`.
+You can also use an environment variable instead. EVO checks the environment variable first, for example `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `GROQ_API_KEY` or `OLLAMA_API_KEY`.
 
 ```bash
 export OPENROUTER_API_KEY="sk-or-v1-..."
@@ -135,9 +135,18 @@ To use another provider:
 
 ```bash
 evo provider list          # show providers and key status
-evo provider use openai    # change the active provider
+evo provider use openai    # change the active provider (also groq, gemini, anthropic, ollama)
 evo provider test          # check the connection and list models
 ```
+
+Groq uses the OpenAI-compatible endpoint at `https://api.groq.com/openai/v1`. Get a key at <https://console.groq.com/keys>, then:
+
+```bash
+evo config set-key groq gsk_...
+evo provider use groq
+```
+
+The default Groq model is `openai/gpt-oss-120b`. Use `evo models --provider groq` or `/models` in chat to list the models for your key.
 
 ### 6. Check that it works
 
@@ -168,6 +177,7 @@ Type `/` to see live suggestions, or use `/help` inside the chat.
 | `/change-provider` | Switch provider and set its API key. No model change. |
 | `/models` | List models for the current provider and switch to another model. |
 | `/effort` | Show or set the thinking effort for the current model. Works only on models that support it. |
+| `/usage` | Show the current configuration and usage details for the current provider. |
 | `/yes` | Turn auto-approve for tools on or off. |
 | `/clear` | Clear the screen and the chat history. |
 | `/help` | Show the command list. |
