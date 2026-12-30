@@ -4,7 +4,7 @@ EVO is an open-source, self-improving AI agent written in Rust. It runs tasks in
 
 EVO gives you:
 
-- A fast CLI with a Claude Code style chat screen: ASCII art banner, live slash suggestions and an animated spinner.
+- A fast CLI with a polished chat screen: a quantum-inspired banner that collapses into view with an interference divider, live slash suggestions, a probability-wave spinner and gradient answer panels.
 - `evo chat` with resume (`evo chat --resume`), auto-compaction of long chats, and `/change-provider` to switch provider inside the chat.
 - Subagents and parallel worker swarms (up to 10 workers) for big tasks.
 - Memory (episodic and semantic), reusable skills, evolution proposals with benchmark gates, and rollback.

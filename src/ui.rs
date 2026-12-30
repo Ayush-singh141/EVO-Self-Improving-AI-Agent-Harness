@@ -47,6 +47,7 @@ fn vt_enabled(which: u32) -> bool {
 
 // ---------- Theme ----------
 
+const CYAN: (u8, u8, u8) = (56, 189, 248);
 const TEAL: (u8, u8, u8) = (94, 234, 212);
 const INDIGO: (u8, u8, u8) = (129, 140, 248);
 const FUCHSIA: (u8, u8, u8) = (232, 121, 249);
@@ -91,42 +92,44 @@ pub fn dim(text: &str) -> String {
 
 // ---------- Quantum glow helpers ----------
 
-// ---------- ASCII art ----------
-
-const ART: [&str; 6] = [
-    "  ███████╗██╗   ██╗ ██████╗ ",
-    "  ██╔════╝██║   ██║██╔═══██╗",
-    "  █████╗  ██║   ██║██║   ██║",
-    "  ██╔══╝  ╚██╗ ██╔╝██║   ██║",
-    "  ███████╗ ╚████╔╝ ╚██████╔╝",
-    "  ╚══════╝  ╚═══╝   ╚═════╝ ",
-];
-
-/// Art rows with the tagline set to the right of the letters.
-fn art_lines() -> Vec<String> {
-    let width = ART.iter().map(|l| l.chars().count()).max().unwrap_or(0);
-    let col = width + 4;
-    ART.iter()
-        .enumerate()
-        .map(|(r, line)| {
-            let mut s = line.to_string();
-            if r == 2 || r == 3 {
-                let pad = col.saturating_sub(line.chars().count());
-                s.push_str(&" ".repeat(pad));
-                if r == 2 {
-                    s.push_str("✦ self-improving");
-                } else {
-                    s.push_str("  AI agent");
-                }
-            }
-            s
-        })
-        .collect()
+/// Cyan → teal → indigo → fuchsia spectrum used across the interface.
+fn gradient_at(t: f32) -> (u8, u8, u8) {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.42 {
+        mix(CYAN, TEAL, t / 0.42)
+    } else if t < 0.72 {
+        mix(TEAL, INDIGO, (t - 0.42) / 0.30)
+    } else {
+        mix(INDIGO, FUCHSIA, (t - 0.72) / 0.28)
+    }
 }
 
-/// Color the art with a teal → indigo → fuchsia wash.
-/// `pos` is the position of a bright light packet; it runs diagonally while it sweeps.
-fn render_art(lines: &[String], pos: f32) -> Vec<String> {
+fn ansi_color(ch: char, rgb: (u8, u8, u8), bold: bool) -> String {
+    let s = ch.to_string().truecolor(rgb.0, rgb.1, rgb.2);
+    if bold {
+        s.bold().to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+// ---------- ASCII art ----------
+
+/// Visible width of every `ART` row in terminal columns.
+const ART_W: usize = 43;
+
+/// EVO wordmark with an orbital `⟨ψ⟩` emblem.
+const ART: [&str; 6] = [
+    "  ███████╗██╗   ██╗ ██████╗                ",
+    "  ██╔════╝██║   ██║██╔═══██╗        ╭─────╮",
+    "  █████╗  ██║   ██║██║   ██║        │ ⟨ψ⟩ │",
+    "  ██╔══╝  ╚██╗ ██╔╝██║   ██║        ╰─────╯",
+    "  ███████╗ ╚████╔╝ ╚██████╔╝               ",
+    "  ╚══════╝  ╚═══╝   ╚═════╝                ",
+];
+
+/// Calm gradient wash of the wordmark (used for piped output and the last frame).
+fn render_art_static(lines: &[String]) -> Vec<String> {
     let rows = lines.len().max(2);
     let maxw = lines.iter().map(|l| l.chars().count()).max().unwrap_or(1).max(1);
     lines
@@ -139,51 +142,221 @@ fn render_art(lines: &[String], pos: f32) -> Vec<String> {
                     out.push(' ');
                     continue;
                 }
-                let t = (r as f32 / (rows - 1) as f32) * 0.65 + (i as f32 / maxw as f32) * 0.35;
-                let base = if t < 0.5 {
-                    mix(TEAL, INDIGO, t * 2.0)
-                } else {
-                    mix(INDIGO, FUCHSIA, (t - 0.5) * 2.0)
-                };
-                let d = (i as f32 - pos + r as f32 * 1.4) / 4.0;
-                let amp = (-(d * d)).exp() * 0.9;
-                let (cr, cg, cb) = mix(base, (240, 255, 252), amp);
-                out.push_str(&ch.to_string().truecolor(cr, cg, cb).bold().to_string());
+                let t = (r as f32 / (rows - 1) as f32) * 0.45 + (i as f32 / maxw as f32) * 0.55;
+                out.push_str(&ansi_color(ch, gradient_at(t), true));
             }
             out
         })
         .collect()
 }
 
-/// Print the banner art. On a real console a light packet sweeps across it once.
+/// Render one frame of the quantum wordmark animation.
+///
+/// * `reveal` (0..=1) collapses the wavefunction from the centre of the art outwards:
+///   cells beyond the front are still a dim probability cloud (`░`), cells at the front
+///   flash, and collapsed cells are solid gradient blocks.
+/// * `pos` is the column of a travelling probability packet (a gaussian envelope that
+///   runs diagonally across the letters).
+/// * `shimmer` is animation time; it drives hue drift and interference fringes.
+/// * `settle` (0..=1) fades the quantum effects so the art comes to rest.
+fn render_art_frame(lines: &[String], pos: f32, reveal: f32, shimmer: f32, settle: f32) -> Vec<String> {
+    let rows = lines.len().max(2);
+    let maxw = lines.iter().map(|l| l.chars().count()).max().unwrap_or(1).max(1);
+    let half = maxw as f32 / 2.0;
+    let calm = 1.0 - settle.clamp(0.0, 1.0);
+    lines
+        .iter()
+        .enumerate()
+        .map(|(r, line)| {
+            let mut out = String::new();
+            for (i, ch) in line.chars().enumerate() {
+                if ch == ' ' {
+                    out.push(' ');
+                    continue;
+                }
+                // Normalised distance from the centre of the art.
+                let dx = (i as f32 - half).abs() / half.max(1.0);
+                let dy = (r as f32 - (rows as f32 - 1.0) / 2.0).abs() / (rows as f32 / 2.0);
+                let dist = (dx * dx + dy * dy * 0.35).sqrt().min(1.0);
+                if reveal < dist {
+                    // Still in superposition: a faint, flickering probability cloud.
+                    let cloud = gradient_at(0.30 + 0.40 * i as f32 / maxw as f32);
+                    let cloud = mix((22, 28, 52), cloud, 0.22);
+                    let flicker = 0.5 + 0.5 * ((i as f32 * 0.9 + r as f32 * 1.7 + shimmer * 6.0).sin());
+                    let g = if flicker > 0.55 { '░' } else { ' ' };
+                    out.push_str(&ansi_color(g, mix(cloud, INDIGO, 0.15), false));
+                    continue;
+                }
+                let t = (r as f32 / (rows - 1) as f32) * 0.45 + (i as f32 / maxw as f32) * 0.55;
+                let drift = 0.06 * (shimmer * 1.6 + r as f32 * 0.5).sin() * calm;
+                let base = gradient_at(t + drift);
+                // Travelling probability packet with a soft gaussian envelope.
+                let d = (i as f32 - pos + r as f32 * 1.6) / 4.5;
+                let packet = (-(d * d)).exp() * 0.95;
+                // Interference fringes from two crossing waves.
+                let fringe = ((i as f32 * 0.55 + shimmer * 5.0).sin()
+                    * (r as f32 * 0.9 - shimmer * 3.0).cos())
+                .max(0.0)
+                    * 0.22
+                    * calm;
+                // Flash right at the collapse front.
+                let front = if reveal < 1.0 && (dist - reveal).abs() < 0.07 { 0.7 * calm } else { 0.0 };
+                let amp = (packet + fringe + front).clamp(0.0, 1.0);
+                let (cr, cg, cb) = mix(base, (240, 255, 252), amp);
+                out.push_str(&ansi_color(ch, (cr, cg, cb), true));
+            }
+            out
+        })
+        .collect()
+}
+
+const RULE_DASH: char = '─';
+const RULE_BOLD: char = '━';
+const RULE_DOT: char = '·';
+
+/// Calm gradient rule: `left` label followed by a gradient line filling `width` columns.
+fn rule_static(left: &str, width: usize) -> String {
+    let width = width.max(8);
+    let used = left.chars().count();
+    let mut out = String::new();
+    for (i, ch) in left.chars().enumerate() {
+        let (r, g, b) = gradient_at(0.10 + 0.55 * i as f32 / width as f32);
+        out.push_str(&ansi_color(ch, (r, g, b), true));
+    }
+    let span = width.saturating_sub(used);
+    for i in 0..span {
+        let x = i as f32 / span.max(1) as f32;
+        let (r, g, b) = gradient_at(0.20 + 0.80 * (used + i) as f32 / width as f32);
+        let (r, g, b) = mix((r, g, b), (226, 244, 255), 0.14 * (1.0 - x));
+        out.push_str(&ansi_color(RULE_DASH, (r, g, b), false));
+    }
+    out
+}
+
+/// Animated rule: two counter-propagating probability packets interfere along the line
+/// and collapse into the calm gradient as `settle` goes 0 → 1.
+fn rule_wave(left: &str, width: usize, phase: f32, settle: f32) -> String {
+    let width = width.max(8);
+    let used = left.chars().count();
+    let span = width.saturating_sub(used).max(1);
+    let settle = settle.clamp(0.0, 1.0);
+    let calm = 1.0 - settle;
+    let c1 = (phase.rem_euclid(1.0)) * span as f32;
+    let c2 = span as f32 - c1;
+    let mut out = String::new();
+    for (i, ch) in left.chars().enumerate() {
+        let (r, g, b) = gradient_at(0.10 + 0.55 * i as f32 / width as f32);
+        let (r, g, b) = mix((r, g, b), (236, 254, 255), 0.35 * calm);
+        out.push_str(&ansi_color(ch, (r, g, b), true));
+    }
+    for i in 0..span {
+        let x = i as f32;
+        let g1 = (-((x - c1) / 6.0).powi(2)).exp();
+        let g2 = (-((x - c2) / 6.0).powi(2)).exp();
+        let interference = 0.5 + 0.5 * ((x - c1) * 0.85).cos() * ((x - c2) * 0.85).cos();
+        let amp = ((g1 + g2) * 0.5 + g1 * g2 * interference).clamp(0.0, 1.0) * calm;
+        let base = gradient_at(0.20 + 0.80 * (used + i) as f32 / width as f32);
+        let glyph = if amp > 0.5 {
+            RULE_BOLD
+        } else if amp > 0.16 || settle > 0.85 {
+            RULE_DASH
+        } else {
+            RULE_DOT
+        };
+        let (cr, cg, cb) = mix(mix(base, INDIGO, 0.30 * calm), (236, 254, 255), amp);
+        out.push_str(&ansi_color(glyph, (cr, cg, cb), amp > 0.5));
+    }
+    out
+}
+
+/// Print a quantum-styled section heading, e.g. `── ⟨ result ⟩ ────────`.
+pub fn section_rule(label: &str) {
+    let width = console_width().clamp(40, 96).saturating_sub(4);
+    let left = format!("── ⟨ {} ⟩ ", label);
+    println!("  {}", rule_static(&left, width));
+}
+
+/// Restores the terminal cursor even if the animation is interrupted.
+struct CursorRestore;
+impl Drop for CursorRestore {
+    fn drop(&mut self) {
+        use std::io::Write;
+        print!("\x1b[?25h");
+        let _ = std::io::stdout().flush();
+    }
+}
+
+/// Brand tagline shown under the wordmark.
+fn tagline_lines() -> Vec<String> {
+    vec![
+        format!("  {} {}", accent("✦").bold(), gradient_text("self-improving AI agent")),
+        format!("  {} {}", accent("↻"), dim("act · verify · learn · evolve — each run refines the next")),
+    ]
+}
+
+/// One animated frame: wordmark rows plus the interfering rule line underneath.
+fn art_frame(pos: f32, reveal: f32, shimmer: f32, settle: f32) -> Vec<String> {
+    let lines: Vec<String> = ART.iter().map(|s| s.to_string()).collect();
+    let mut frame = render_art_frame(&lines, pos, reveal, shimmer, settle);
+    frame.push(rule_wave("── ⟨ ψ ⟩ ", ART_W, shimmer * 0.55, settle));
+    frame
+}
+
+/// Print the banner art.
+///
+/// On a real console the wordmark collapses out of a probability cloud while a
+/// probability packet sweeps across it and the rule underneath interferes and settles.
+/// Piped output gets the final calm frame only.
 fn print_art() {
     use std::io::Write;
-    let lines = art_lines();
+    let static_lines: Vec<String> = ART.iter().map(|s| s.to_string()).collect();
     if !std::io::stdout().is_terminal() {
-        for l in render_art(&lines, -999.0) {
+        for l in render_art_static(&static_lines) {
             println!("{}", l);
         }
+        println!("{}", rule_static("── ⟨ ψ ⟩ ", ART_W));
         return;
     }
-    let maxw = lines.iter().map(|l| l.chars().count()).max().unwrap_or(1) as f32;
-    let frames = 20;
+    let _cursor = CursorRestore;
+    print!("\x1b[?25l");
+    let _ = std::io::stdout().flush();
+
+    let frames = 36usize;
     let mut last = 0usize;
+    let mut buf = String::new();
+    let mut stdout = std::io::stdout();
     for f in 0..=frames {
-        let pos = -6.0 + (maxw + 14.0) * (f as f32 / frames as f32);
-        let rendered = render_art(&lines, pos);
-        let mut buf = String::new();
+        let u = f as f32 / frames as f32;
+        // Wavefunction collapse: the front moves from the centre outwards.
+        let reveal = (u / 0.68).min(1.0);
+        // Probability packet sweeps left → right once the cloud starts to collapse.
+        let sweep = ((u - 0.12) / 0.88).clamp(0.0, 1.0);
+        let pos = -8.0 + (ART_W as f32 + 18.0) * sweep;
+        // Interference fades after the packet has passed the middle.
+        let settle = ((u - 0.55) / 0.45).clamp(0.0, 1.0);
+        let shimmer = f as f32 * 0.11;
+        let render = if f == frames {
+            let mut calm = render_art_static(&static_lines);
+            calm.push(rule_static("── ⟨ ψ ⟩ ", ART_W));
+            calm
+        } else {
+            art_frame(pos, reveal, shimmer, settle)
+        };
+        buf.clear();
         if last > 0 {
             buf.push_str(&format!("\x1b[{}A", last));
         }
-        for l in &rendered {
+        for l in &render {
             buf.push_str("\r\x1b[2K");
             buf.push_str(l);
             buf.push_str("\r\n");
         }
-        last = rendered.len();
-        print!("{}", buf);
-        let _ = std::io::stdout().flush();
-        std::thread::sleep(Duration::from_millis(16));
+        last = render.len();
+        let _ = stdout.write_all(buf.as_bytes());
+        let _ = stdout.flush();
+        if f < frames {
+            std::thread::sleep(Duration::from_millis(18));
+        }
     }
 }
 
@@ -193,11 +366,7 @@ fn gradient_text(text: &str) -> String {
     let mut out = String::new();
     for (i, ch) in text.chars().enumerate() {
         let t = i as f32 / (n - 1) as f32;
-        let (r, g, b) = if t < 0.5 {
-            mix(TEAL, INDIGO, t * 2.0)
-        } else {
-            mix(INDIGO, FUCHSIA, (t - 0.5) * 2.0)
-        };
+        let (r, g, b) = gradient_at(t);
         out.push_str(&ch.to_string().truecolor(r, g, b).to_string());
     }
     out
@@ -208,26 +377,45 @@ fn gradient_text(text: &str) -> String {
 static ACTIVE: Mutex<Option<ProgressBar>> = Mutex::new(None);
 static SPIN_MSG: Mutex<String> = Mutex::new(String::new());
 
-/// Shimmering "thinking" text. A bright packet moves along the word.
-/// Over time the packet spreads and calms, like a wave losing coherence.
+/// Shimmering "thinking" text. Two probability packets travel in opposite directions
+/// along the words and interfere where they cross, while the hue drifts slowly.
+/// Over time the packets spread and calm, like a wave losing coherence.
 fn spin_text(msg: &str, secs: f32) -> String {
     let chars: Vec<char> = msg.chars().collect();
     if chars.is_empty() {
         return String::new();
     }
     let n = chars.len() as f32;
-    let spread = 1.1 + (secs * 0.4).min(3.5);
-    let travel = n + spread * 2.0;
-    let centre = (secs * 5.0) % travel - spread;
-    let calm = (1.0 - secs / 18.0).max(0.45);
+    let spread = 1.4 + (secs * 0.35).min(3.0);
+    let travel = n + spread * 4.0;
+    let c1 = (secs * 7.0) % travel - spread * 2.0;
+    let c2 = travel - c1 - spread * 2.0;
+    let calm = (1.0 - secs / 20.0).max(0.5);
+    let drift = 0.08 * (secs * 0.6).sin();
     let mut out = String::new();
     for (i, ch) in chars.iter().enumerate() {
-        let d = (i as f32 - centre) / spread;
-        let amp = (-(d * d)).exp() * calm;
-        let (r, g, b) = mix((120, 132, 176), (196, 252, 255), amp);
+        let x = i as f32;
+        let g1 = (-(((x - c1) / spread).powi(2))).exp();
+        let g2 = (-(((x - c2) / spread).powi(2))).exp();
+        let interference = 0.5 + 0.5 * ((x - c1) * 0.9).cos() * ((x - c2) * 0.9).cos();
+        let amp = ((g1 + g2) * 0.5 + 0.6 * g1 * g2 * interference).clamp(0.0, 1.0) * calm;
+        let base = gradient_at((0.25 + 0.5 * (i as f32 / n) + drift).clamp(0.0, 1.0));
+        let dark = mix((96, 108, 152), base, 0.35);
+        let (r, g, b) = mix(dark, (236, 254, 255), amp);
         out.push_str(&ch.to_string().truecolor(r, g, b).to_string());
     }
     out
+}
+
+/// Quantum prefix for spinner and prompt text.
+fn spin_prefix() -> String {
+    let (r, g, b) = gradient_at(0.18);
+    format!("{} ", "⟨ψ⟩".truecolor(r, g, b).bold())
+}
+
+/// Spinner message with the `⟨ψ⟩` prefix and the animated wave text.
+fn spin_display(msg: &str, secs: f32) -> String {
+    format!("{}{}", spin_prefix(), spin_text(msg, secs))
 }
 
 /// A "thinking" spinner shown while the model is called.
@@ -242,9 +430,9 @@ impl Spinner {
         let pb = ProgressBar::new_spinner();
         let style = ProgressStyle::with_template("{spinner:.cyan} {msg} {elapsed:.dim}")
             .unwrap_or_else(|_| ProgressStyle::default_spinner())
-            .tick_chars("✢✳✶✻✽✻✶✳");
+            .tick_chars("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏");
         pb.set_style(style);
-        pb.set_message(spin_text(msg, 0.0));
+        pb.set_message(spin_display(msg, 0.0));
         pb.enable_steady_tick(Duration::from_millis(80));
         if let Ok(mut g) = SPIN_MSG.lock() {
             *g = msg.to_string();
@@ -259,7 +447,7 @@ impl Spinner {
             let start = std::time::Instant::now();
             while !stop_t.load(Ordering::Relaxed) {
                 let msg = SPIN_MSG.lock().map(|m| m.clone()).unwrap_or_default();
-                pb_t.set_message(spin_text(&msg, start.elapsed().as_secs_f32()));
+                pb_t.set_message(spin_display(&msg, start.elapsed().as_secs_f32()));
                 std::thread::sleep(Duration::from_millis(65));
             }
         });
@@ -279,7 +467,7 @@ pub fn set_spinner_message(msg: &str) {
     }
     if let Ok(g) = ACTIVE.lock() {
         if let Some(pb) = g.as_ref() {
-            pb.set_message(spin_text(&msg, 0.0));
+            pb.set_message(spin_display(&msg, 0.0));
         }
     }
 }
@@ -310,7 +498,13 @@ fn out(text: &str) {
 // ---------- Banner ----------
 
 fn info_row(label: &str, value: &str) -> String {
-    format!("  {}  {}", dim(&format!("{:<10}", label)), value)
+    format!("  {} {}  {}", accent("◆"), dim(&format!("{:<10}", label)), value)
+}
+
+fn print_tagline() {
+    for l in tagline_lines() {
+        println!("{}", l);
+    }
 }
 
 fn mode_mark(provider: &str, mode: &str) -> String {
@@ -335,7 +529,7 @@ fn pill(text: &str, bg: (u8, u8, u8)) -> String {
 pub fn banner(provider: &str, mode: &str, models: &str, workspace: &str) {
     println!();
     print_art();
-    println!("  {}", gradient_text("↻ act · verify · learn · evolve — each run refines the next"));
+    print_tagline();
     println!();
     println!("{}", info_row("provider", &mode_mark(provider, mode)));
     if !models.is_empty() {
@@ -348,7 +542,7 @@ pub fn banner(provider: &str, mode: &str, models: &str, workspace: &str) {
 pub fn header(provider: &str, mode: &str, models: &str) {
     println!();
     print_art();
-    println!("  {}", gradient_text("↻ act · verify · learn · evolve — each run refines the next"));
+    print_tagline();
     println!();
     println!("{}", info_row("provider", &mode_mark(provider, mode)));
     if !models.is_empty() {
@@ -386,21 +580,17 @@ pub fn chat_header(session: &str, auto_approve: bool, resume: Option<(usize, usi
             )
         );
     }
-    let cmd_items = [
-        accent("/help"),
-        accent("/continue"),
-        accent("/plan"),
-        accent("/diff"),
-        accent("/undo"),
-        accent("/change-provider"),
-        accent("/models"),
-        accent("/status"),
-        accent("/exit"),
-    ];
-    println!(
-        "{}",
-        info_row("commands", &cmd_items.join(&dim(" · ")))
-    );
+    let row1 = ["/help", "/continue", "/plan", "/diff", "/undo"];
+    let row2 = ["/status", "/models", "/change-provider", "/exit"];
+    let join = |items: &[&str]| {
+        items
+            .iter()
+            .map(|c| accent(c))
+            .collect::<Vec<_>>()
+            .join(&dim(" · "))
+    };
+    println!("{}", info_row("commands", &join(&row1)));
+    println!("{}{}", " ".repeat(16), join(&row2));
     println!();
 }
 
@@ -423,22 +613,32 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/exit", "quit EVO (also /quit)"),
 ];
 
+/// Visible width of the chat prompt in terminal columns.
+const PROMPT_COLS: usize = 6;
+
+/// Styled chat prompt: `⟨ψ⟩ ❯ `.
+fn prompt_text() -> String {
+    format!("{} {} ", accent("⟨ψ⟩").bold(), accent("❯").bold())
+}
+
 /// Styled chat input prompt.
 pub fn print_prompt() {
-    print!("{} ", accent("❯").bold());
+    print!("{}", prompt_text());
     use std::io::Write;
     let _ = std::io::stdout().flush();
 }
 
 pub fn help() {
     println!();
-    println!("  {}", accent("✻ commands").bold());
+    section_rule("commands");
     for (cmd, desc) in COMMANDS {
-        println!("  {}  {}", accent(&format!("{:<17}", cmd)), dim(desc));
+        println!("  {}  {}", accent(&format!("{:<18}", cmd)).bold(), dim(desc));
     }
-    println!("  {}  {}", accent(&format!("{:<17}", "/quit")), dim("quit EVO (also /exit)"));
+    println!("  {}  {}", accent(&format!("{:<18}", "/quit")).bold(), dim("quit EVO (also /exit)"));
     println!();
-    println!("  {}", dim("Tip: give a clear objective. EVO plans, uses tools, verifies and learns."));
+    section_rule("tip");
+    println!("  {}", dim("Give a clear objective. EVO plans, uses tools, verifies and learns."));
+    println!();
 }
 
 // ---------- Interactive chat input with slash suggestions ----------
@@ -479,14 +679,15 @@ fn console_width() -> usize {
     }
 }
 
-fn fit_line(cmd: &str, desc: &str, width: usize) -> String {
-    let head = format!("  {:<17} ", cmd);
+fn fit_line(cmd: &str, desc: &str, width: usize, active: bool) -> String {
+    let marker = if active { "▸ " } else { "  " };
+    let head = format!("  {}{:<17} ", marker, cmd);
     let room = width.saturating_sub(head.chars().count() + 1);
     let text: String = desc.chars().take(room).collect();
     format!("{}{}", head, text)
 }
 
-const PLACEHOLDER: &str = "ask anything · / for commands";
+const PLACEHOLDER: &str = "ask anything  ·  / for commands  ·  @ to attach files";
 
 /// Cursor row (0-indexed relative to the prompt's starting row) after printing `printed_cols` characters.
 /// On VT terminals, printing the exact `width`-th column keeps the cursor on the same row in pending-wrap.
@@ -505,18 +706,18 @@ fn draw_input(prompt: &str, buf: &[char], sugg: &[(&str, &str)], sel: Option<usi
     out.push_str(prompt);
     let printed_len = if buf.is_empty() {
         out.push_str(&dim(PLACEHOLDER));
-        2 + PLACEHOLDER.chars().count()
+        PROMPT_COLS + PLACEHOLDER.chars().count()
     } else {
         for ch in buf {
             out.push(*ch);
         }
-        2 + buf.len()
+        PROMPT_COLS + buf.len()
     };
-    let text_len = 2 + buf.len();
+    let text_len = PROMPT_COLS + buf.len();
     for (i, (cmd, desc)) in sugg.iter().enumerate() {
         out.push_str("\r\n");
-        let line = fit_line(cmd, desc, width);
         let active = sel.map(|s| s == i).unwrap_or(i == 0);
+        let line = fit_line(cmd, desc, width, active);
         if active {
             out.push_str(&format!("\x1b[1m{}\x1b[0m", accent(&line)));
         } else {
@@ -639,7 +840,7 @@ pub fn record_history(entry: &str) {
 /// browse previous prompts and slash commands.
 /// Returns Ok(None) on Ctrl+C or end of input.
 pub fn read_chat_input() -> std::io::Result<Option<String>> {
-    let prompt = format!("{} ", accent("❯").bold());
+    let prompt = prompt_text();
     if !console_input() {
         print_prompt();
         let mut line = String::new();
@@ -805,6 +1006,7 @@ pub fn read_chat_input() -> std::io::Result<Option<String>> {
 /// Print the final answer of a task, Claude Code style.
 pub fn answer(text: &str, verified: bool, secs: f64, task_id: &str) {
     println!();
+    section_rule("result");
     for line in text.trim_end().lines() {
         println!("  {}", line);
     }
@@ -840,17 +1042,17 @@ pub fn event(event: &str, payload: &Value) {
         "task.started" => {
             out(&format!(
                 "  {} {}  {}",
-                coral("⏺"),
+                coral("◈"),
                 "task".bold(),
                 dim(&short(&text("objective"), 80))
             ));
         }
         "plan.generated" => {
             if let Some(steps) = payload.get("steps").and_then(|v| v.as_array()) {
-                out(&format!("  {} {}", accent("#").bold(), "plan".bold()));
+                out(&format!("  {} {}", accent("◈").bold(), "plan".bold()));
                 for (i, s) in steps.iter().enumerate() {
                     if let Some(s) = s.as_str() {
-                        out(&format!("    {} {}", dim(&format!("{}.", i + 1)), short(s, 100)));
+                        out(&format!("    {} {} {}", dim("○"), dim(&format!("{}.", i + 1)), short(s, 100)));
                     }
                 }
             }
@@ -869,7 +1071,7 @@ pub fn event(event: &str, payload: &Value) {
             let detail = if summary.is_empty() { short(&text("arguments"), 100) } else { short(&summary, 120) };
             out(&format!(
                 "  {} {}{}",
-                coral("⏺"),
+                coral("◈"),
                 text("tool").bold(),
                 dim(&format!("({})", detail))
             ));
@@ -911,7 +1113,7 @@ pub fn event(event: &str, payload: &Value) {
                 let more = if n > 2 { " …" } else { "" };
                 out(&format!(
                     "  {} {} {}",
-                    accent("◆").bold(),
+                    accent("⟡").bold(),
                     "evolution".truecolor(FUCHSIA.0, FUCHSIA.1, FUCHSIA.2).to_string(),
                     dim(&format!("{} proposal{} · {}{}", n, if n == 1 { "" } else { "s" }, ids, more))
                 ));
@@ -919,13 +1121,13 @@ pub fn event(event: &str, payload: &Value) {
         }
         "plan.updated" => {
             if let Some(steps) = payload.get("steps").and_then(|v| v.as_array()) {
-                out(&format!("  {} {}", accent("#").bold(), "plan updated".bold()));
+                out(&format!("  {} {}", accent("◈").bold(), "plan updated".bold()));
                 for s in steps.iter().take(12) {
                     let desc = s.get("description").and_then(|v| v.as_str()).unwrap_or("");
                     let status = s.get("status").and_then(|v| v.as_str()).unwrap_or("pending");
                     let mark = match status {
-                        "completed" => ok("✔"),
-                        "in_progress" => warn("▸"),
+                        "completed" => ok("●"),
+                        "in_progress" => warn("◉"),
                         _ => dim("○"),
                     };
                     out(&format!("    {} {} {}", mark, dim(&format!("[{}]", status)), short(desc, 100)));
@@ -1098,7 +1300,27 @@ pub fn event(event: &str, payload: &Value) {
 
 #[cfg(test)]
 mod tests {
-    use super::prompt_cursor_row;
+    use super::*;
+
+    fn strip_ansi(s: &str) -> String {
+        let mut out = String::new();
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                if chars.peek() == Some(&'[') {
+                    chars.next();
+                    for n in chars.by_ref() {
+                        if n.is_ascii_alphabetic() {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
 
     #[test]
     fn prompt_cursor_row_handles_exact_width_without_overshoot() {
@@ -1107,5 +1329,50 @@ mod tests {
         assert_eq!(prompt_cursor_row(121, 120), 1);
         assert_eq!(prompt_cursor_row(240, 120), 1);
         assert_eq!(prompt_cursor_row(241, 120), 2);
+    }
+
+    #[test]
+    fn art_rows_are_uniform_and_match_art_width() {
+        for row in ART {
+            assert_eq!(row.chars().count(), ART_W, "row = {:?}", row);
+        }
+        let lines: Vec<String> = ART.iter().map(|s| s.to_string()).collect();
+        for row in render_art_static(&lines) {
+            assert_eq!(strip_ansi(&row).chars().count(), ART_W);
+        }
+    }
+
+    #[test]
+    fn animated_frames_keep_the_grid_shape() {
+        for step in [0.0f32, 0.25, 0.6, 0.95, 1.0] {
+            let frame = art_frame(-4.0 + 55.0 * step, step, step * 3.0, step);
+            assert_eq!(frame.len(), ART.len() + 1);
+            for row in &frame[..ART.len()] {
+                assert_eq!(strip_ansi(row).chars().count(), ART_W, "step {step}");
+            }
+            assert_eq!(strip_ansi(&frame[ART.len()]).chars().count(), ART_W, "rule width at step {step}");
+        }
+    }
+
+    #[test]
+    fn rules_fill_the_requested_width() {
+        for width in [40usize, 60, 80] {
+            assert_eq!(strip_ansi(&rule_static("── ⟨ result ⟩ ", width)).chars().count(), width);
+            for phase in [0.0f32, 0.3, 0.7] {
+                assert_eq!(strip_ansi(&rule_wave("── ⟨ ψ ⟩ ", width, phase, 0.2)).chars().count(), width);
+            }
+        }
+    }
+
+    #[test]
+    fn prompt_and_suggestions_have_stable_widths() {
+        assert_eq!(strip_ansi(&prompt_text()).chars().count(), PROMPT_COLS);
+        let long = "x".repeat(100);
+        let active = fit_line("/plan", &long, 80, true);
+        assert!(active.starts_with("  ▸ /plan"), "{}", active);
+        assert_eq!(active.chars().count(), 79);
+        let idle = fit_line("/plan", &long, 80, false);
+        assert!(idle.starts_with("    /plan"), "{}", idle);
+        assert_eq!(idle.chars().count(), 79);
     }
 }
