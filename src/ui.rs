@@ -269,12 +269,17 @@ impl Spinner {
 
 /// Update the text next to the active spinner (for example, the model being tried).
 pub fn set_spinner_message(msg: &str) {
+    let msg = if crate::cancel::esc_active() && !msg.contains("Esc to cancel") {
+        format!("{} · Esc to cancel", msg)
+    } else {
+        msg.to_string()
+    };
     if let Ok(mut g) = SPIN_MSG.lock() {
-        *g = msg.to_string();
+        *g = msg.clone();
     }
     if let Ok(g) = ACTIVE.lock() {
         if let Some(pb) = g.as_ref() {
-            pb.set_message(spin_text(msg, 0.0));
+            pb.set_message(spin_text(&msg, 0.0));
         }
     }
 }
@@ -353,7 +358,7 @@ pub fn header(provider: &str, mode: &str, models: &str) {
 }
 
 /// Header shown when an interactive chat session starts.
-pub fn chat_header(session: &str, auto_approve: bool, resume: Option<(usize, String)>) {
+pub fn chat_header(session: &str, auto_approve: bool, resume: Option<(usize, usize, String)>) {
     let state = if auto_approve {
         pill("auto-approve on", GREEN)
     } else {
@@ -363,35 +368,38 @@ pub fn chat_header(session: &str, auto_approve: bool, resume: Option<(usize, Str
         "{}",
         info_row("session", &format!("{}  {}  {}", accent(session), dim("·"), state))
     );
-    if let Some((turns, title)) = resume {
+    if let Some((completed, unfinished, title)) = resume {
+        let turn_text = if unfinished > 0 {
+            format!(
+                "{} completed · {} unfinished",
+                completed,
+                unfinished
+            )
+        } else {
+            format!("{} turns", completed)
+        };
         println!(
             "{}",
             info_row(
                 "resumed",
-                &format!("{}  {}", ok(&format!("{} turns", turns)), dim(&format!("· {}", short(&title, 40))))
+                &format!("{}  {}", ok(&turn_text), dim(&format!("· {}", short(&title, 40))))
             )
         );
     }
+    let cmd_items = [
+        accent("/help"),
+        accent("/continue"),
+        accent("/plan"),
+        accent("/diff"),
+        accent("/undo"),
+        accent("/change-provider"),
+        accent("/models"),
+        accent("/status"),
+        accent("/exit"),
+    ];
     println!(
         "{}",
-        info_row(
-            "commands",
-            &format!(
-                "{} {} {} {} {} {} {} {} {} {} {} {}",
-                accent("/help"),
-                dim("·"),
-                accent("/change-provider"),
-                dim("·"),
-                accent("/models"),
-                dim("·"),
-                accent("/effort"),
-                dim("·"),
-                accent("/usage"),
-                dim("·"),
-                accent("/clear"),
-                dim("· /exit")
-            )
-        )
+        info_row("commands", &cmd_items.join(&dim(" · ")))
     );
     println!();
 }
@@ -399,6 +407,13 @@ pub fn chat_header(session: &str, auto_approve: bool, resume: Option<(usize, Str
 /// Slash commands shown by /help and the live suggestion list.
 pub const COMMANDS: &[(&str, &str)] = &[
     ("/yes", "toggle auto-approve for tools"),
+    ("/continue", "resume the latest paused, failed or cancelled task in this session"),
+    ("/plan", "show the latest task's plan and step statuses"),
+    ("/diff", "show workspace changes made by the latest task"),
+    ("/undo", "restore the workspace to before the latest task's edits"),
+    ("/status", "show provider, workspace, permissions and session status"),
+    ("/cost", "show token usage per provider (today and all time)"),
+    ("/compact", "summarize earlier chat history to free context"),
     ("/change-provider", "switch provider and API key"),
     ("/models", "list and switch models for the current provider"),
     ("/effort", "set thinking effort for the current model"),
@@ -428,7 +443,7 @@ pub fn help() {
 
 // ---------- Interactive chat input with slash suggestions ----------
 
-const SUGGEST_LIMIT: usize = 8;
+const SUGGEST_LIMIT: usize = 14;
 
 fn slash_matches(buf: &str) -> Vec<(&'static str, &'static str)> {
     if !buf.starts_with('/') || buf.contains(' ') {
@@ -471,23 +486,33 @@ fn fit_line(cmd: &str, desc: &str, width: usize) -> String {
     format!("{}{}", head, text)
 }
 
-fn draw_input(prompt: &str, buf: &[char], sugg: &[(&str, &str)], sel: Option<usize>) {
+const PLACEHOLDER: &str = "ask anything · / for commands";
+
+/// Cursor row (0-indexed relative to the prompt's starting row) after printing `printed_cols` characters.
+/// On VT terminals, printing the exact `width`-th column keeps the cursor on the same row in pending-wrap.
+fn prompt_cursor_row(printed_cols: usize, width: usize) -> usize {
+    printed_cols.saturating_sub(1) / width.max(1)
+}
+
+fn draw_input(prompt: &str, buf: &[char], sugg: &[(&str, &str)], sel: Option<usize>, prev_row: &mut usize) {
     use std::io::Write;
     let width = console_width().max(20);
-    let text_len = 2 + buf.len();
-    let rows_up = text_len / width;
     let mut out = String::from("\r");
-    if rows_up > 0 {
-        out.push_str(&format!("\x1b[{}A", rows_up));
+    if *prev_row > 0 {
+        out.push_str(&format!("\x1b[{}A", *prev_row));
     }
     out.push_str("\x1b[J");
     out.push_str(prompt);
-    if buf.is_empty() {
-        out.push_str(&dim("ask anything · / for commands"));
-    }
-    for ch in buf {
-        out.push(*ch);
-    }
+    let printed_len = if buf.is_empty() {
+        out.push_str(&dim(PLACEHOLDER));
+        2 + PLACEHOLDER.chars().count()
+    } else {
+        for ch in buf {
+            out.push(*ch);
+        }
+        2 + buf.len()
+    };
+    let text_len = 2 + buf.len();
     for (i, (cmd, desc)) in sugg.iter().enumerate() {
         out.push_str("\r\n");
         let line = fit_line(cmd, desc, width);
@@ -500,24 +525,22 @@ fn draw_input(prompt: &str, buf: &[char], sugg: &[(&str, &str)], sel: Option<usi
     }
     if !sugg.is_empty() {
         out.push_str(&format!("\x1b[{}A", sugg.len()));
-        let col = text_len % width;
+        let col = if text_len % width == 0 { width - 1 } else { text_len % width };
         out.push('\r');
         if col > 0 {
             out.push_str(&format!("\x1b[{}C", col));
         }
     }
+    *prev_row = prompt_cursor_row(printed_len, width);
     print!("{}", out);
     let _ = std::io::stdout().flush();
 }
 
-fn finish_input(prompt: &str, buf: &[char]) {
+fn finish_input(prompt: &str, buf: &[char], prev_row: usize) {
     use std::io::Write;
-    let width = console_width().max(20);
-    let text_len = 2 + buf.len();
-    let rows_up = text_len / width;
     let mut out = String::from("\r");
-    if rows_up > 0 {
-        out.push_str(&format!("\x1b[{}A", rows_up));
+    if prev_row > 0 {
+        out.push_str(&format!("\x1b[{}A", prev_row));
     }
     out.push_str("\x1b[J");
     out.push_str(prompt);
@@ -638,7 +661,8 @@ pub fn read_chat_input() -> std::io::Result<Option<String>> {
         let mut hist_pos: Option<usize> = None;
         let mut draft: Vec<char> = Vec::new();
         let mut hist_browse = false;
-        draw_input(&prompt, &buf, &sugg, sel);
+        let mut prev_row: usize = 0;
+        draw_input(&prompt, &buf, &sugg, sel, &mut prev_row);
         loop {
             let w = next_key();
             if w == 0xE0 || w == 0x00 {
@@ -695,7 +719,7 @@ pub fn read_chat_input() -> std::io::Result<Option<String>> {
                     }
                     _ => {}
                 }
-                draw_input(&prompt, &buf, &sugg, sel);
+                draw_input(&prompt, &buf, &sugg, sel, &mut prev_row);
                 continue;
             }
             if (0xD800..0xDC00).contains(&w) {
@@ -707,7 +731,7 @@ pub fn read_chat_input() -> std::io::Result<Option<String>> {
                 hist_browse = false;
                 sugg = slash_matches(&buf.iter().collect::<String>());
                 sel = None;
-                draw_input(&prompt, &buf, &sugg, sel);
+                draw_input(&prompt, &buf, &sugg, sel, &mut prev_row);
                 continue;
             }
             match w {
@@ -724,12 +748,12 @@ pub fn read_chat_input() -> std::io::Result<Option<String>> {
                                 sel = None;
                                 hist_pos = None;
                                 hist_browse = false;
-                                draw_input(&prompt, &buf, &sugg, sel);
+                                draw_input(&prompt, &buf, &sugg, sel, &mut prev_row);
                                 continue;
                             }
                         }
                     }
-                    finish_input(&prompt, &buf);
+                    finish_input(&prompt, &buf, prev_row);
                     let _ = std::io::stdout().flush();
                     record_history(&trimmed);
                     return Ok(Some(trimmed));
@@ -740,7 +764,7 @@ pub fn read_chat_input() -> std::io::Result<Option<String>> {
                         hist_browse = false;
                         sugg = slash_matches(&buf.iter().collect::<String>());
                         sel = None;
-                        draw_input(&prompt, &buf, &sugg, sel);
+                        draw_input(&prompt, &buf, &sugg, sel, &mut prev_row);
                     }
                 }
                 0x09 => {
@@ -750,11 +774,11 @@ pub fn read_chat_input() -> std::io::Result<Option<String>> {
                         sel = None;
                         hist_pos = None;
                         hist_browse = false;
-                        draw_input(&prompt, &buf, &sugg, sel);
+                        draw_input(&prompt, &buf, &sugg, sel, &mut prev_row);
                     }
                 }
                 0x03 => {
-                    finish_input(&prompt, &buf);
+                    finish_input(&prompt, &buf, prev_row);
                     return Ok(None);
                 }
                 0x1B => {}
@@ -765,7 +789,7 @@ pub fn read_chat_input() -> std::io::Result<Option<String>> {
                         hist_browse = false;
                         sugg = slash_matches(&buf.iter().collect::<String>());
                         sel = None;
-                        draw_input(&prompt, &buf, &sugg, sel);
+                        draw_input(&prompt, &buf, &sugg, sel, &mut prev_row);
                     }
                 }
                 _ => {}
@@ -893,8 +917,62 @@ pub fn event(event: &str, payload: &Value) {
                 ));
             }
         }
+        "plan.updated" => {
+            if let Some(steps) = payload.get("steps").and_then(|v| v.as_array()) {
+                out(&format!("  {} {}", accent("#").bold(), "plan updated".bold()));
+                for s in steps.iter().take(12) {
+                    let desc = s.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                    let status = s.get("status").and_then(|v| v.as_str()).unwrap_or("pending");
+                    let mark = match status {
+                        "completed" => ok("✔"),
+                        "in_progress" => warn("▸"),
+                        _ => dim("○"),
+                    };
+                    out(&format!("    {} {} {}", mark, dim(&format!("[{}]", status)), short(desc, 100)));
+                }
+            }
+        }
+        "build.started" => {
+            out(&format!(
+                "  {} {} {}",
+                accent("⚙"),
+                "check".bold(),
+                dim(&short(&text("command"), 100))
+            ));
+        }
+        "build.completed" => {
+            let ok_build = payload.get("success").and_then(|v| v.as_bool()).unwrap_or(false);
+            let diag = text("diagnostics");
+            let status = if ok_build { ok("passed") } else { err("failed") };
+            if diag.trim().is_empty() {
+                out(&format!("  {} {} {}", dim("⎿"), status, dim(&text("command"))));
+            } else {
+                out(&format!(
+                    "  {} {} {}",
+                    dim("⎿"),
+                    status,
+                    dim(&format!("{} · {}", short(&text("command"), 60), one_line(&diag, 120)))
+                ));
+            }
+        }
+        "checkpoint.restored" => {
+            out(&format!(
+                "  {} {} {}",
+                warn("↺"),
+                warn("workspace restored"),
+                dim(&one_line(&text("summary"), 100))
+            ));
+        }
         "task.completed" => {
             out(&format!("  {} {}", ok("✔"), ok("task completed")));
+            let hint = text("undo_hint");
+            if !hint.is_empty() {
+                out(&format!("  {} {}", warn("↺"), dim(&short(&hint, 180))));
+            }
+            let restored = text("checkpoint_restored");
+            if !restored.is_empty() {
+                out(&format!("  {} {}", warn("↺"), dim(&short(&restored, 160))));
+            }
         }
         "task.paused" => {
             let reason = text("reason");
@@ -904,6 +982,19 @@ pub fn event(event: &str, payload: &Value) {
                 warn("paused"),
                 dim(&if reason.is_empty() { text("status") } else { reason })
             ));
+        }
+        "task.cancelled" => {
+            let reason = text("reason");
+            out(&format!(
+                "  {} {} {}",
+                warn("⏹"),
+                warn("cancelled"),
+                dim(&if reason.is_empty() { "cancelled by user (Esc)".to_string() } else { reason })
+            ));
+            let hint = text("resume_hint");
+            if !hint.is_empty() {
+                out(&format!("  {} {}", dim("↳"), dim(&short(&hint, 200))));
+            }
         }
         "task.resumed" => {
             out(&format!("  {} {}", accent("▶"), "resumed".bold()));
@@ -981,6 +1072,20 @@ pub fn event(event: &str, payload: &Value) {
             let rows = payload.get("rows").map(|v| v.to_string()).unwrap_or_else(|| "?".into());
             out(&format!("  {} {}", dim("↔"), dim(&format!("postgres synced · {} rows", rows.replace('"', "")))));
         }
+        "model.fallback" => {
+            out(&format!(
+                "  {} {}",
+                warn("⚠"),
+                dim(&format!("switched to {} ({} unavailable)", text("to"), text("from")))
+            ));
+        }
+        "model.recovery" => {
+            out(&format!(
+                "  {} {}",
+                accent("↻"),
+                dim(&text("reason"))
+            ));
+        }
         "verification.started" | "reflection.started" | "step.completed" => {}
         "memory.index_failed" | "postgres.sync_failed" | "task.failed" | "subagent.failed" => {
             out(&format!("  {} {}", err("⚠"), dim(&format!("{}: {}", event, one_line(&text("error"), 120)))));
@@ -988,5 +1093,19 @@ pub fn event(event: &str, payload: &Value) {
         _ => {
             out(&format!("  {} {}", dim("·"), dim(&format!("{} {}", event, one_line(&payload.to_string(), 100)))));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prompt_cursor_row;
+
+    #[test]
+    fn prompt_cursor_row_handles_exact_width_without_overshoot() {
+        assert_eq!(prompt_cursor_row(2, 120), 0);
+        assert_eq!(prompt_cursor_row(120, 120), 0);
+        assert_eq!(prompt_cursor_row(121, 120), 1);
+        assert_eq!(prompt_cursor_row(240, 120), 1);
+        assert_eq!(prompt_cursor_row(241, 120), 2);
     }
 }

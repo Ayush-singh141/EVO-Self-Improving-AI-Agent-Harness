@@ -69,6 +69,16 @@ pub struct Config {
     pub auto_compact: bool,
     /// Ask before destructive or external tools run.
     pub require_approval: bool,
+    /// Permission mode: "ask" (default), "read-only", "workspace-write" or "full-auto".
+    pub permission_mode: String,
+    /// Tool names the user approved with "always" (persisted across sessions).
+    pub allowed_tools: Vec<String>,
+    /// Automatically route to other configured providers when the active one is rate-limited.
+    pub auto_fallback: bool,
+    /// Run detected build/typecheck/test commands after file edits and feed failures back.
+    pub auto_build: bool,
+    /// Restore the workspace snapshot when verification rejects a completion.
+    pub restore_on_unverified: bool,
     pub allow_shell: bool,
     pub allow_write: bool,
     pub allow_python: bool,
@@ -120,6 +130,11 @@ impl Default for Config {
             max_context_chars: 60_000,
             auto_compact: true,
             require_approval: true,
+            permission_mode: "ask".into(),
+            allowed_tools: vec![],
+            auto_fallback: true,
+            auto_build: true,
+            restore_on_unverified: false,
             allow_shell: true,
             allow_write: true,
             allow_python: true,
@@ -186,7 +201,7 @@ impl Default for Config {
             gemini: ProviderConfig {
                 api_key_env: "GEMINI_API_KEY".into(),
                 base_url: "https://generativelanguage.googleapis.com".into(),
-                model: "gemini-2.0-flash".into(),
+                model: "gemini-3.8-flash".into(),
                 model_mode: "default".into(),
                 timeout_seconds: 120,
                 ..Default::default()
@@ -368,6 +383,29 @@ impl Config {
             "auto_compact" => self.auto_compact = parse_bool(value)?,
             "memory_top_k" => self.memory_top_k = parse_num(value)?,
             "require_approval" => self.require_approval = parse_bool(value)?,
+            "permission_mode" => {
+                let v = value.trim().to_lowercase();
+                if !matches!(v.as_str(), "ask" | "read-only" | "readonly" | "workspace-write" | "workspace_write" | "full-auto" | "full_auto" | "auto") {
+                    bail!("permission_mode must be one of: ask, read-only, workspace-write, full-auto");
+                }
+                self.permission_mode = match v.as_str() {
+                    "readonly" => "read-only".into(),
+                    "workspace_write" => "workspace-write".into(),
+                    "full_auto" | "auto" => "full-auto".into(),
+                    other => other.to_string(),
+                };
+            }
+            "allowed_tools" => {
+                let v = value.trim();
+                self.allowed_tools = if v.is_empty() || v.eq_ignore_ascii_case("none") {
+                    vec![]
+                } else {
+                    v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+                };
+            }
+            "auto_fallback" => self.auto_fallback = parse_bool(value)?,
+            "auto_build" => self.auto_build = parse_bool(value)?,
+            "restore_on_unverified" => self.restore_on_unverified = parse_bool(value)?,
             "allow_shell" => self.allow_shell = parse_bool(value)?,
             "allow_write" => self.allow_write = parse_bool(value)?,
             "allow_python" => self.allow_python = parse_bool(value)?,

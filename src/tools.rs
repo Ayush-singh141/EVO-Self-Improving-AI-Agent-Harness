@@ -2,8 +2,10 @@ use crate::config::Config;
 use crate::providers::{truncate, ToolSpec};
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Child, Command as StdCommand, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,18 +28,38 @@ pub fn tool_defs() -> Vec<ToolDef> {
         ToolDef {
             spec: ToolSpec {
                 name: "fs_read".into(),
-                description: "Read a text file from the workspace. Path is relative to the workspace root.".into(),
+                description: "Read a text file from the workspace (or an approved path outside it). For large files use offset (1-based start line) and limit (number of lines) to page through it; the result includes line numbers and hints when more lines remain.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
                         "path": {"type": "string", "description": "Workspace-relative file path"},
-                        "max_chars": {"type": "integer", "description": "Maximum characters to return"}
+                        "max_chars": {"type": "integer", "description": "Maximum characters to return"},
+                        "offset": {"type": "integer", "description": "1-based first line to return (paged read)"},
+                        "limit": {"type": "integer", "description": "Maximum number of lines to return"}
                     },
                     "required": ["path"]
                 }),
             },
             permission: Permission::ReadOnly,
             destructive: false,
+        },
+        ToolDef {
+            spec: ToolSpec {
+                name: "fs_edit".into(),
+                description: "Edit an existing workspace file by replacing an exact string. old_string must match exactly once unless replace_all=true. Prefer this over fs_write for changing existing files; use fs_write only for new files or full rewrites. Include enough surrounding context in old_string to make the match unique.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Workspace-relative file path"},
+                        "old_string": {"type": "string", "description": "Exact text to replace (must be unique unless replace_all is true)"},
+                        "new_string": {"type": "string", "description": "Replacement text (may be empty to delete)"},
+                        "replace_all": {"type": "boolean", "description": "Replace every occurrence (default false)"}
+                    },
+                    "required": ["path", "old_string", "new_string"]
+                }),
+            },
+            permission: Permission::Write,
+            destructive: true,
         },
         ToolDef {
             spec: ToolSpec {
@@ -70,12 +92,14 @@ pub fn tool_defs() -> Vec<ToolDef> {
         ToolDef {
             spec: ToolSpec {
                 name: "fs_search".into(),
-                description: "Search workspace file names and contents for a substring (case-insensitive).".into(),
+                description: "Search workspace file names and contents for a substring (case-insensitive). Set context to include nearby lines around each match and max_matches to widen or narrow the result count.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
                         "pattern": {"type": "string", "description": "Text to search for"},
-                        "path": {"type": "string", "description": "Workspace-relative directory (default '.')"}
+                        "path": {"type": "string", "description": "Workspace-relative directory (default '.')"},
+                        "context": {"type": "integer", "description": "Lines of context before/after each match (default 0)"},
+                        "max_matches": {"type": "integer", "description": "Maximum matches to return (default 40, max 200)"}
                     },
                     "required": ["pattern"]
                 }),
@@ -86,15 +110,60 @@ pub fn tool_defs() -> Vec<ToolDef> {
         ToolDef {
             spec: ToolSpec {
                 name: "shell".into(),
-                description: "Run a restricted command from an allowlist (cargo, git read-only subcommands, pip, pytest, ollama, uv, node, npm, make, rustc, ls, cat, head, tail, wc, grep, rg, find, echo, pwd, which, uname, where, dir) in the workspace. Put arguments with spaces in quotes. Unquoted pipes, redirects and chaining are rejected. Python is not run through this tool: use the python tool instead.".into(),
+                description: "Run a command in the workspace (or a workspace-relative cwd). Common dev programs (cargo, git, npm, pytest, pip, make, docker, ls, cat, grep, rg, find, sed, awk, cp, mv, rm, curl, ...) are allowed; pipes, redirects and chaining (|, >, &&, ;) work through the system shell when needed. Read-only commands (git status/diff/log, cargo check/test, npm test, ls, grep, ...) run without approval. Installs, writes, destructive or network commands need approval. Python code must use the python tool. Long-running processes: pass background=true to start one and get a job_id, then action=\"logs\" (with job_id) to read its log, action=\"stop\" to kill it, or action=\"list\" to list jobs.".into(),
                 parameters: json!({
                     "type": "object",
-                    "properties": {"command": {"type": "string", "description": "Command line to run"}},
-                    "required": ["command"]
+                    "properties": {
+                        "command": {"type": "string", "description": "Command line to run"},
+                        "cwd": {"type": "string", "description": "Workspace-relative working directory (default workspace root)"},
+                        "background": {"type": "boolean", "description": "Start as a background job and return a job_id (default false)"},
+                        "action": {"type": "string", "description": "run (default), logs, stop or list (with job_id)"},
+                        "job_id": {"type": "string", "description": "Background job id for logs/stop"}
+                    }
                 }),
             },
             permission: Permission::Execute,
             destructive: true,
+        },
+        ToolDef {
+            spec: ToolSpec {
+                name: "repo_map".into(),
+                description: "Return a compact map of the repository: manifests, files with line counts, and key symbols. Call this before exploring a large codebase so you know where to look.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "max_chars": {"type": "integer", "description": "Maximum characters to return (default 3000)"}
+                    }
+                }),
+            },
+            permission: Permission::ReadOnly,
+            destructive: false,
+        },
+        ToolDef {
+            spec: ToolSpec {
+                name: "update_plan".into(),
+                description: "Update the live task plan. Send the full steps list with each step's status. Use it after finishing a step, when starting one, or when the plan changes so progress survives compaction and resume.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "steps": {
+                            "type": "array",
+                            "description": "All plan steps with statuses",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "description": {"type": "string", "description": "Short concrete step description"},
+                                    "status": {"type": "string", "description": "pending | in_progress | completed"}
+                                },
+                                "required": ["description", "status"]
+                            }
+                        }
+                    },
+                    "required": ["steps"]
+                }),
+            },
+            permission: Permission::ReadOnly,
+            destructive: false,
         },
         ToolDef {
             spec: ToolSpec {
@@ -287,12 +356,13 @@ pub fn tool_defs() -> Vec<ToolDef> {
         ToolDef {
             spec: ToolSpec {
                 name: "spawn_subagent".into(),
-                description: "Start a worker subagent with a smaller step budget and its own isolated workspace. Use it for a self-contained part of the objective. Returns the subagent's final result.".into(),
+                description: "Start a subagent with a smaller step budget. role='explore' runs read-only in the main workspace and returns a concise distilled summary with paths/line numbers (ideal for codebase exploration). role='worker' (default) edits an isolated copy of the workspace and returns a compact result. Use it for a self-contained part of the objective.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
                         "objective": {"type": "string", "description": "Self-contained objective for the subagent"},
-                        "max_steps": {"type": "integer", "description": "Step budget (default 8, max 20)"}
+                        "max_steps": {"type": "integer", "description": "Step budget (default 8, max 20)"},
+                        "role": {"type": "string", "description": "explore (read-only, main workspace) or worker (default, isolated copy)"}
                     },
                     "required": ["objective"]
                 }),
@@ -430,6 +500,15 @@ pub fn specs() -> Vec<ToolSpec> {
     tool_defs().into_iter().map(|d| d.spec).collect()
 }
 
+/// Tool specs enabled by the current configuration.
+pub fn specs_for_config(cfg: &Config) -> Vec<ToolSpec> {
+    tool_defs()
+        .into_iter()
+        .filter(|d| check_policy(cfg, &d.spec.name).allowed)
+        .map(|d| d.spec)
+        .collect()
+}
+
 pub fn find_def(name: &str) -> Option<ToolDef> {
     tool_defs().into_iter().find(|d| d.spec.name == name)
 }
@@ -453,24 +532,36 @@ pub fn check_policy(cfg: &Config, tool: &str) -> PolicyDecision {
             }
         }
     };
-    match tool {
-        "fs_read" | "fs_list" | "fs_search" => PolicyDecision {
+    let mode = cfg.permission_mode.trim().to_lowercase();
+    if mode == "read-only" {
+        return if def.permission == Permission::ReadOnly {
+            PolicyDecision { allowed: true, needs_approval: false, reason: "read-only mode: read-only tool".into() }
+        } else {
+            PolicyDecision {
+                allowed: false,
+                needs_approval: false,
+                reason: format!("permission_mode=read-only blocks '{}'", tool),
+            }
+        };
+    }
+    let mut decision = match tool {
+        "fs_read" | "fs_list" | "fs_search" | "repo_map" | "update_plan" => PolicyDecision {
             allowed: true,
             needs_approval: false,
             reason: "read-only tool".into(),
         },
-        "fs_write" => {
+        "fs_write" | "fs_edit" => {
             if !cfg.allow_write {
                 PolicyDecision { allowed: false, needs_approval: false, reason: "file writes are disabled (allow_write=false)".into() }
             } else {
-                PolicyDecision { allowed: true, needs_approval: cfg.require_approval, reason: "file write in workspace".into() }
+                PolicyDecision { allowed: true, needs_approval: cfg.require_approval, reason: "file edit in workspace".into() }
             }
         }
         "shell" => {
             if !cfg.allow_shell {
                 PolicyDecision { allowed: false, needs_approval: false, reason: "shell is disabled (allow_shell=false)".into() }
             } else {
-                PolicyDecision { allowed: true, needs_approval: cfg.require_approval, reason: "restricted shell command".into() }
+                PolicyDecision { allowed: true, needs_approval: cfg.require_approval, reason: "shell command".into() }
             }
         }
         "python" => {
@@ -514,7 +605,24 @@ pub fn check_policy(cfg: &Config, tool: &str) -> PolicyDecision {
             }
         }
         _ => PolicyDecision { allowed: false, needs_approval: def.destructive, reason: "unhandled tool".into() },
+    };
+    if !decision.allowed {
+        return decision;
     }
+    if mode == "full-auto" {
+        decision.needs_approval = false;
+        decision.reason = format!("{} (full-auto)", decision.reason);
+    } else if mode == "workspace-write" {
+        if matches!(def.permission, Permission::ReadOnly | Permission::Write) {
+            decision.needs_approval = false;
+            decision.reason = format!("{} (workspace-write)", decision.reason);
+        }
+    }
+    if cfg.allowed_tools.iter().any(|t| t.trim() == tool) {
+        decision.needs_approval = false;
+        decision.reason = format!("{} (allowed_tools)", decision.reason);
+    }
+    decision
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -543,6 +651,9 @@ pub struct ToolContext {
     pub max_output_chars: usize,
     pub sandbox: Sandbox,
     pub browser_timeout: Duration,
+    /// Set only after the user (or --yes) approved reading the given path outside
+    /// the workspace for this single fs_read/fs_list call.
+    pub outside_read_approved: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -629,6 +740,29 @@ fn arg_str(args: &Value, key: &str) -> Option<String> {
     args.get(key).and_then(|v| v.as_str()).map(|s| s.to_string())
 }
 
+/// True when a path is absolute or uses '..' to point outside the workspace.
+pub fn path_outside_workspace(path: &str) -> bool {
+    let p = Path::new(path);
+    p.is_absolute()
+        || p.components()
+            .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir | Component::ParentDir))
+}
+
+/// Resolve a read target. Outside-workspace paths are only honored when the call
+/// was explicitly approved; otherwise the workspace-only resolver applies.
+fn resolve_read_path(workspace: &Path, rel: &str, allow_outside: bool) -> Result<PathBuf> {
+    if allow_outside && path_outside_workspace(rel) {
+        let p = Path::new(rel);
+        let joined = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            workspace.join(p)
+        };
+        return Ok(std::fs::canonicalize(&joined).unwrap_or(joined));
+    }
+    resolve_path(workspace, rel)
+}
+
 pub(crate) fn resolve_path(workspace: &Path, rel: &str) -> Result<PathBuf> {
     let ws = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
     let p = Path::new(rel);
@@ -651,6 +785,58 @@ pub(crate) fn resolve_path(workspace: &Path, rel: &str) -> Result<PathBuf> {
     Ok(joined)
 }
 
+/// Truncate long output while keeping both the start and the end. Build and test
+/// failures almost always appear at the tail, so tail-only truncation would hide them.
+fn truncate_head_tail(s: &str, max: usize) -> String {
+    let total = s.chars().count();
+    if total <= max {
+        return s.to_string();
+    }
+    let reserve = 40.min(max / 4);
+    let budget = max.saturating_sub(reserve);
+    let head_len = (budget / 4).max(1);
+    let mut tail_len = budget.saturating_sub(head_len).max(1);
+    let omitted0 = total.saturating_sub(head_len + tail_len);
+    let marker0 = format!("\n...[{} chars omitted]...\n", omitted0);
+    let extra = marker0.chars().count().saturating_sub(reserve);
+    tail_len = tail_len.saturating_sub(extra).max(1);
+    let omitted = total.saturating_sub(head_len + tail_len);
+    let marker = format!("\n...[{} chars omitted]...\n", omitted);
+    let head: String = s.chars().take(head_len).collect();
+    let tail: String = s.chars().skip(total - tail_len).collect();
+    format!("{}{}{}", head, marker, tail)
+}
+
+/// Build/test commands get a longer timeout than quick shell commands.
+fn shell_timeout(parts: &[String], base: Duration) -> Duration {
+    let prog = parts
+        .first()
+        .map(|s| s.to_lowercase())
+        .unwrap_or_default();
+    let prog = prog.strip_suffix(".exe").unwrap_or(&prog).to_string();
+    let sub = parts.get(1).map(|s| s.to_lowercase()).unwrap_or_default();
+    let long = match prog.as_str() {
+        "cargo" => matches!(
+            sub.as_str(),
+            "build" | "test" | "run" | "check" | "clippy" | "install" | "fetch" | "update" | "add" | "doc" | "bench"
+        ),
+        "npm" | "pnpm" | "yarn" | "bun" => matches!(
+            sub.as_str(),
+            "install" | "i" | "ci" | "add" | "run" | "test" | "build" | "update" | "create"
+        ),
+        "npx" | "uv" | "make" | "cmake" | "rustc" => true,
+        "pip" | "pip3" => matches!(sub.as_str(), "install" | "download" | "wheel"),
+        "go" => matches!(sub.as_str(), "build" | "test" | "run" | "get" | "mod" | "install"),
+        "dotnet" => matches!(sub.as_str(), "build" | "test" | "run" | "restore" | "publish"),
+        _ => false,
+    };
+    if long {
+        base.max(Duration::from_secs(300))
+    } else {
+        base
+    }
+}
+
 /// Run a subprocess with a timeout; child is killed on drop/timeout.
 async fn run_cmd(program: &str, args: &[String], cwd: &Path, timeout: Duration, max: usize) -> Result<ToolResult> {
     let mut cmd = tokio::process::Command::new(program);
@@ -660,7 +846,12 @@ async fn run_cmd(program: &str, args: &[String], cwd: &Path, timeout: Duration, 
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    match tokio::time::timeout(timeout, cmd.output()).await {
+    let out_res = tokio::select! {
+        biased;
+        _ = crate::cancel::wait() => return Ok(ToolResult::fail("cancelled by user (Esc)")),
+        r = tokio::time::timeout(timeout, cmd.output()) => r,
+    };
+    match out_res {
         Ok(Ok(out)) => {
             let mut text = String::new();
             let so = String::from_utf8_lossy(&out.stdout);
@@ -677,7 +868,7 @@ async fn run_cmd(program: &str, args: &[String], cwd: &Path, timeout: Duration, 
             if text.trim().is_empty() {
                 text = format!("(no output; exit code {:?})", out.status.code());
             }
-            Ok(ToolResult { output: truncate(text.trim(), max), success: out.status.success() })
+            Ok(ToolResult { output: truncate_head_tail(text.trim(), max), success: out.status.success() })
         }
         Ok(Err(e)) => Ok(ToolResult::fail(format!("failed to start '{}': {}", program, e))),
         Err(_) => Ok(ToolResult::fail(format!("timed out after {}s", timeout.as_secs()))),
@@ -697,6 +888,14 @@ fn mount_path(p: &Path) -> String {
     let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let s = canon.to_string_lossy().replace('\\', "/");
     s.strip_prefix("//?/").map(|x| x.to_string()).unwrap_or(s)
+}
+
+fn is_docker_daemon_error(output: &str) -> bool {
+    let lower = output.to_lowercase();
+    lower.contains("failed to create task for container")
+        || lower.contains("failed to create shim task")
+        || lower.contains("error response from daemon")
+        || lower.contains("cannot connect to the docker daemon")
 }
 
 /// Run a command locally or inside the configured Docker sandbox.
@@ -726,7 +925,21 @@ async fn run_sandboxed(sandbox: &Sandbox, program: &str, args: &[String], cwd: &
             dargs.extend(args.iter().cloned());
             // The first run may need to pull the image.
             let wait = if timeout < Duration::from_secs(120) { Duration::from_secs(120) } else { timeout };
-            run_cmd("docker", &dargs, cwd, wait, max).await
+            let mut res = run_cmd("docker", &dargs, cwd, wait, max).await?;
+            if !res.success && is_docker_daemon_error(&res.output) {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                res = run_cmd("docker", &dargs, cwd, wait, max).await?;
+                if !res.success && is_docker_daemon_error(&res.output) {
+                    res.output = truncate(
+                        &format!(
+                            "{}\n[EVO hint: Docker failed to start the container. Check Docker Desktop, or run `evo config set sandbox local` for host tools like cargo/rustc.]",
+                            res.output
+                        ),
+                        max,
+                    );
+                }
+            }
+            Ok(res)
         }
     }
 }
@@ -853,15 +1066,44 @@ pub(crate) async fn detect_browser() -> Option<String> {
     None
 }
 
-fn shell_validate(command: &str) -> Result<Vec<String>> {
-    let cmd = command.trim();
-    if cmd.is_empty() {
-        bail!("empty command");
+/// Allowlisted programs for the shell tool. The list is an allow/auto-approve
+/// boundary, not a read-only list: write/install/network commands run after approval.
+const SHELL_ALLOWLIST: &[&str] = &[
+    "cargo", "rustc", "rustup", "git", "pip", "pip3", "pytest", "ollama", "uv", "node", "npm",
+    "npx", "bun", "yarn", "pnpm", "go", "cmake", "dotnet", "make", "mkdir", "touch", "cd",
+    "ls", "dir", "cat", "head", "tail", "wc", "grep", "rg", "find", "echo", "pwd", "which",
+    "uname", "where", "sed", "awk", "sort", "uniq", "diff", "cp", "mv", "rm", "ln", "chmod",
+    "stat", "du", "df", "tar", "zip", "unzip", "curl", "wget", "date", "sleep", "env",
+    "printenv", "ps", "tasklist", "taskkill", "docker", "gh", "java", "javac", "mvn", "gradle",
+    "ruby", "php", "composer", "perl", "lua", "swift", "openssl",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShellPlan {
+    Direct { program: String, args: Vec<String> },
+    Shell(String),
+}
+
+fn base_program(p: &str) -> String {
+    let lower = p.trim().trim_matches('"').trim_matches('\'').to_lowercase();
+    let lower = lower.strip_suffix(".exe").unwrap_or(&lower).to_string();
+    // Strip a path prefix such as /usr/bin/git or C:\...\git.
+    lower.rsplit(|c| c == '/' || c == '\\').next().unwrap_or(&lower).to_string()
+}
+
+fn check_program_allowed(program: &str) -> Result<String> {
+    let base = base_program(program);
+    if matches!(base.as_str(), "python" | "python3" | "py") {
+        bail!("use the python tool for Python code; the shell tool does not run Python");
     }
-    // No shell is started: the program runs directly with these arguments.
-    // Split on whitespace, keep quoted text as one argument, and reject
-    // unquoted shell metacharacters so the command stays simple and safe.
-    const FORBIDDEN: [char; 11] = [';', '|', '&', '>', '<', '`', '$', '(', ')', '{', '}'];
+    if !SHELL_ALLOWLIST.contains(&base.as_str()) {
+        bail!("command '{}' is not in the shell allowlist", program.trim());
+    }
+    Ok(base)
+}
+
+/// Tokenize a simple (no metacharacter) command, honoring single/double quotes.
+fn split_quoted(cmd: &str) -> Result<Vec<String>> {
     let mut parts: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut has_cur = false;
@@ -872,7 +1114,7 @@ fn shell_validate(command: &str) -> Result<Vec<String>> {
                 if ch == q {
                     quote = None;
                 } else if ch == '\n' || ch == '\r' {
-                    bail!("newlines are not allowed in commands");
+                    bail!("newlines are not allowed in simple commands");
                 } else {
                     cur.push(ch);
                 }
@@ -886,11 +1128,6 @@ fn shell_validate(command: &str) -> Result<Vec<String>> {
                         parts.push(std::mem::take(&mut cur));
                         has_cur = false;
                     }
-                } else if FORBIDDEN.contains(&ch) {
-                    bail!(
-                        "shell metacharacter '{}' is not allowed outside quotes; put the argument in quotes or use the python tool",
-                        ch
-                    );
                 } else {
                     cur.push(ch);
                     has_cur = true;
@@ -904,48 +1141,877 @@ fn shell_validate(command: &str) -> Result<Vec<String>> {
     if has_cur {
         parts.push(cur);
     }
-    if parts.is_empty() {
-        bail!("empty command");
-    }
-    let base = parts[0].to_lowercase();
-    let base = base.strip_suffix(".exe").unwrap_or(&base).to_string();
-    let allowed = [
-        "cargo", "git", "pip", "pip3", "pytest", "ollama", "uv", "node", "npm", "make", "rustc",
-        "ls", "cat", "head", "tail", "wc", "grep", "rg", "find", "echo", "pwd", "which", "uname", "where", "dir",
-    ];
-    if matches!(base.as_str(), "python" | "python3" | "py") {
-        bail!("use the python tool for Python code; the shell tool does not run Python");
-    }
-    if !allowed.contains(&base.as_str()) {
-        bail!("command '{}' is not in the allowlist", parts[0]);
-    }
-    if base == "git" {
-        let sub = parts.get(1).map(|s| s.to_lowercase()).unwrap_or_default();
-        let safe = ["status", "diff", "log", "show", "rev-parse", "branch", "ls-files", "remote", "describe", "shortlog"];
-        if !safe.contains(&sub.as_str()) {
-            bail!("git subcommand '{}' is not allowed (read-only subcommands only)", sub);
-        }
-        for p in &parts[2..] {
-            if p.starts_with('-') && (p.contains("output") || p.contains("exec") || p.contains("upload")) {
-                bail!("git option '{}' is not allowed", p);
-            }
-        }
-    }
-    if base == "cargo" {
-        let sub = parts.get(1).map(|s| s.to_lowercase()).unwrap_or_default();
-        let safe = ["build", "check", "test", "run", "clippy", "fmt", "metadata", "tree", "--version", "version"];
-        if !safe.contains(&sub.as_str()) {
-            bail!("cargo subcommand '{}' is not allowed", sub);
-        }
-    }
     Ok(parts)
 }
 
-fn search_dir(root: &Path, pattern: &str, max_matches: usize, max_file_bytes: u64) -> Vec<String> {
+fn has_shell_meta(cmd: &str) -> bool {
+    let mut quote: Option<char> = None;
+    for ch in cmd.chars() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                }
+            }
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                } else if matches!(ch, '$' | '`' | '\n' | '\r') {
+                    return true;
+                }
+            }
+            None => {
+                if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                } else if matches!(ch, ';' | '|' | '&' | '>' | '<' | '`' | '$' | '(' | ')' | '{' | '}' | '\n' | '\r') {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Split a shell command line into segments on unquoted ; | & and newlines.
+fn shell_segments(cmd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut prev = '\0';
+    for ch in cmd.chars() {
+        match quote {
+            Some(q) => {
+                cur.push(ch);
+                if ch == q {
+                    quote = None;
+                }
+            }
+            None => {
+                if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                    cur.push(ch);
+                } else if ch == '&' && prev == '>' {
+                    // Redirection such as 2>&1 or >&2: keep it inside the segment.
+                    cur.push(ch);
+                } else if matches!(ch, ';' | '|' | '&' | '\n' | '\r') {
+                    if !cur.trim().is_empty() {
+                        out.push(std::mem::take(&mut cur));
+                    } else {
+                        cur.clear();
+                    }
+                } else {
+                    cur.push(ch);
+                }
+            }
+        }
+        prev = ch;
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn segment_program_and_args(seg: &str) -> (String, Vec<String>) {
+    let toks = split_quoted(seg).unwrap_or_default();
+    let mut idx = 0usize;
+    // Skip leading VAR=value environment assignments.
+    while idx < toks.len() && toks[idx].contains('=') && !toks[idx].starts_with('-') {
+        idx += 1;
+    }
+    if idx >= toks.len() {
+        return (String::new(), vec![]);
+    }
+    (toks[idx].clone(), toks[idx + 1..].to_vec())
+}
+
+/// Validate a simple command (no shell metacharacters) into an argv vector.
+fn shell_validate(command: &str) -> Result<Vec<String>> {
+    let cmd = command.trim();
+    if cmd.is_empty() {
+        bail!("empty command");
+    }
+    let parts = split_quoted(cmd)?;
+    if parts.is_empty() {
+        bail!("empty command");
+    }
+    check_program_allowed(&parts[0])?;
+    Ok(parts)
+}
+
+/// Parse and validate any command line: simple commands run directly, while
+/// pipes/redirects/chaining run through the platform shell after every segment's
+/// program is checked against the allowlist.
+pub fn shell_plan(command: &str) -> Result<ShellPlan> {
+    let cmd = command.trim();
+    if cmd.is_empty() {
+        bail!("empty command");
+    }
+    if has_shell_meta(cmd) {
+        let segments = shell_segments(cmd);
+        if segments.is_empty() {
+            bail!("empty command");
+        }
+        for seg in &segments {
+            let (program, _) = segment_program_and_args(seg);
+            if program.is_empty() {
+                continue;
+            }
+            check_program_allowed(&program)?;
+        }
+        return Ok(ShellPlan::Shell(cmd.to_string()));
+    }
+    let parts = shell_validate(cmd)?;
+    Ok(ShellPlan::Direct { program: parts[0].clone(), args: parts[1..].to_vec() })
+}
+
+fn segment_is_safe_read(seg: &str) -> bool {
+    let (program, args) = segment_program_and_args(seg);
+    if program.is_empty() {
+        return true;
+    }
+    let base = base_program(&program);
+    let lower_args: Vec<String> = args.iter().map(|a| a.to_lowercase()).collect();
+    let has = |needle: &str| lower_args.iter().any(|a| a == needle || a.starts_with(&format!("{}=", needle)));
+    match base.as_str() {
+        "ls" | "dir" | "cat" | "head" | "tail" | "wc" | "grep" | "rg" | "echo" | "pwd" | "which"
+        | "uname" | "where" | "stat" | "du" | "df" | "sort" | "uniq" | "diff" => true,
+        "find" => !lower_args.iter().any(|a| matches!(a.as_str(), "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fprint" | "-fls")),
+        "sed" => !lower_args.iter().any(|a| a == "-i" || a.starts_with("-i") || a.starts_with("--in-place")),
+        "cd" => !args.iter().any(|a| a.contains("..")),
+        "git" => {
+            let sub = lower_args.iter().find(|a| !a.starts_with('-')).cloned().unwrap_or_default();
+            if lower_args.iter().any(|a| a.contains("--output") || a.contains("--exec") || a.contains("--upload-pack")) {
+                return false;
+            }
+            match sub.as_str() {
+                "status" | "diff" | "log" | "show" | "rev-parse" | "ls-files" | "blame" | "grep" | "describe" | "shortlog" => true,
+                "branch" => !lower_args.iter().any(|a| a == "-d" || a == "-D" || a == "-m" || a == "-M" || a == "-c" || a == "-C" || a.starts_with("--delete") || a.starts_with("--move") || a.starts_with("--copy") || a.starts_with("--edit-description")),
+                "remote" => lower_args.iter().skip(1).all(|a| a == "-v" || a == "--verbose" || a == "show" || a == "get-url"),
+                _ => false,
+            }
+        }
+        "cargo" => {
+            let sub = lower_args.iter().find(|a| !a.starts_with('-')).cloned().unwrap_or_default();
+            match sub.as_str() {
+                "check" | "test" | "clippy" | "metadata" | "tree" | "verify-project" | "version" | "search" => true,
+                "fmt" => has("--check"),
+                _ => lower_args.iter().any(|a| a == "--version" || a == "-v" || a == "--list"),
+            }
+        }
+        "npm" | "pnpm" | "yarn" | "bun" => {
+            let sub = lower_args.iter().find(|a| !a.starts_with('-')).cloned().unwrap_or_default();
+            match sub.as_str() {
+                "test" | "t" | "ls" | "list" | "outdated" | "why" | "view" => true,
+                "run" => matches!(lower_args.get(lower_args.iter().position(|a| a == "run").map(|i| i + 1).unwrap_or(usize::MAX)).map(|s| s.as_str()), Some("test") | Some("typecheck") | Some("lint") | Some("check")),
+                _ => lower_args.iter().any(|a| a == "--version" || a == "-v" || a == "version"),
+            }
+        }
+        "pytest" => true,
+        "go" => {
+            let sub = lower_args.iter().find(|a| !a.starts_with('-')).cloned().unwrap_or_default();
+            matches!(sub.as_str(), "test" | "vet" | "list" | "version")
+        }
+        "dotnet" => {
+            let sub = lower_args.iter().find(|a| !a.starts_with('-')).cloned().unwrap_or_default();
+            sub == "test"
+        }
+        "node" => lower_args.iter().any(|a| a == "--version" || a == "-v"),
+        "rustc" => lower_args.iter().any(|a| a == "--version" || a == "-v"),
+        "rustup" => lower_args.iter().any(|a| a == "show" || a == "--version"),
+        "gh" => {
+            let sub = lower_args.iter().find(|a| !a.starts_with('-')).cloned().unwrap_or_default();
+            matches!(sub.as_str(), "status" | "auth" | "issue" | "pr" | "repo" | "search" | "run")
+        }
+        _ => false,
+    }
+}
+
+/// True when every part of the command is read-only/verification work that can run
+/// without approval (git status/diff/log, cargo check/test, npm test, ls, grep, ...).
+pub fn shell_auto_approved(command: &str) -> bool {
+    let cmd = command.trim();
+    if cmd.is_empty() || cmd.contains('`') || cmd.contains("$(") {
+        return false;
+    }
+    // Output redirection writes files; merging stderr (2>&1) is harmless.
+    let cleaned = cmd.replace("2>&1", " ");
+    if cleaned.contains('>') || cleaned.contains('<') {
+        return false;
+    }
+    let segments = shell_segments(&cleaned);
+    !segments.is_empty() && segments.iter().all(|s| segment_is_safe_read(s))
+}
+
+/// Alias used by runtime/auto-build logic to tell read-only commands from mutations.
+pub fn command_is_read_only(command: &str) -> bool {
+    shell_auto_approved(command)
+}
+
+fn shell_quote_arg(a: &str) -> String {
+    if a.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:=@+%,".contains(c)) && !a.is_empty() {
+        a.to_string()
+    } else {
+        format!("'{}'", a.replace('\'', "'\\''"))
+    }
+}
+
+fn shell_timeout_for_command(command: &str, base: Duration) -> Duration {
+    for seg in shell_segments(command) {
+        let (_, args) = segment_program_and_args(&seg);
+        let (program, _) = segment_program_and_args(&seg);
+        let mut parts = vec![program];
+        parts.extend(args);
+        let t = shell_timeout(&parts, base);
+        if t > base {
+            return t;
+        }
+    }
+    base
+}
+
+struct BgJob {
+    child: Child,
+    log: PathBuf,
+    command: String,
+    cwd: PathBuf,
+}
+
+static BG_JOBS: OnceLock<Mutex<HashMap<String, BgJob>>> = OnceLock::new();
+
+fn bg_jobs() -> &'static Mutex<HashMap<String, BgJob>> {
+    BG_JOBS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Kill and reap all background shell jobs owned by this process.
+pub fn stop_all_background() {
+    if let Ok(mut map) = bg_jobs().lock() {
+        for (_, mut job) in map.drain() {
+            let _ = job.child.kill();
+            let _ = job.child.wait();
+        }
+    }
+}
+
+fn spawn_background_job(plan: ShellPlan, cwd: &Path, workspace: &Path) -> ToolResult {
+    let dir = workspace.join(".evo_tmp").join("bg");
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        return ToolResult::fail(format!("cannot create background log directory: {}", e));
+    }
+    let id = crate::db::new_id("job");
+    let log = dir.join(format!("{}.log", id));
+    let file = match std::fs::File::create(&log) {
+        Ok(f) => f,
+        Err(e) => return ToolResult::fail(format!("cannot create background log: {}", e)),
+    };
+    let out = match file.try_clone() {
+        Ok(f) => f,
+        Err(e) => return ToolResult::fail(format!("cannot open background log: {}", e)),
+    };
+    let err = match file.try_clone() {
+        Ok(f) => f,
+        Err(e) => return ToolResult::fail(format!("cannot open background log: {}", e)),
+    };
+    let mut cmd = match &plan {
+        ShellPlan::Direct { program, args } => {
+            let mut c = StdCommand::new(program);
+            c.args(args);
+            c
+        }
+        ShellPlan::Shell(line) => {
+            if cfg!(windows) {
+                let mut c = StdCommand::new("cmd");
+                c.arg("/C").arg(line);
+                c
+            } else {
+                let mut c = StdCommand::new("sh");
+                c.arg("-c").arg(line);
+                c
+            }
+        }
+    };
+    cmd.current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(out))
+        .stderr(Stdio::from(err));
+    match cmd.spawn() {
+        Ok(child) => {
+            let cmd_label = match &plan {
+                ShellPlan::Direct { program, args } => {
+                    let mut s = program.clone();
+                    for a in args { s.push(' '); s.push_str(a); }
+                    s
+                }
+                ShellPlan::Shell(line) => line.clone(),
+            };
+            let pid = child.id();
+            if let Ok(mut map) = bg_jobs().lock() {
+                map.insert(id.clone(), BgJob { child, log: log.clone(), command: cmd_label, cwd: cwd.to_path_buf() });
+            }
+            ToolResult::ok(format!(
+                "started background job {} (pid {})\nlog: {}\nUse shell with action=\"logs\" and job_id=\"{}\" to read output, or action=\"stop\" to kill it.",
+                id,
+                pid,
+                log.display(),
+                id
+            ))
+        }
+        Err(e) => ToolResult::fail(format!("failed to start background command: {}", e)),
+    }
+}
+
+fn background_logs(job_id: &str) -> ToolResult {
+    let mut map = match bg_jobs().lock() {
+        Ok(m) => m,
+        Err(_) => return ToolResult::fail("background job registry lock poisoned"),
+    };
+    let job = match map.get_mut(job_id) {
+        Some(j) => j,
+        None => return ToolResult::fail(format!("unknown background job '{}' (use action=\"list\")", job_id)),
+    };
+    let content = std::fs::read_to_string(&job.log).unwrap_or_default();
+    let status = match job.child.try_wait() {
+        Ok(Some(_)) => "exited",
+        _ => "running",
+    };
+    let body = if content.trim().is_empty() {
+        "(no output yet)".to_string()
+    } else {
+        truncate_head_tail(content.trim(), 6000)
+    };
+    ToolResult::ok(format!(
+        "job {} ({}) status={}\ncommand: {}\ncwd: {}\n--- log ({}) ---\n{}",
+        job_id,
+        status,
+        status,
+        job.command,
+        job.cwd.display(),
+        job.log.display(),
+        body
+    ))
+}
+
+fn stop_background_job(job_id: &str) -> ToolResult {
+    let mut map = match bg_jobs().lock() {
+        Ok(m) => m,
+        Err(_) => return ToolResult::fail("background job registry lock poisoned"),
+    };
+    let mut job = match map.remove(job_id) {
+        Some(j) => j,
+        None => return ToolResult::fail(format!("unknown background job '{}' (use action=\"list\")", job_id)),
+    };
+    let _ = job.child.kill();
+    let _ = job.child.wait();
+    ToolResult::ok(format!("stopped background job {} (command: {})", job_id, job.command))
+}
+
+fn list_background_jobs() -> ToolResult {
+    let mut map = match bg_jobs().lock() {
+        Ok(m) => m,
+        Err(_) => return ToolResult::fail("background job registry lock poisoned"),
+    };
+    if map.is_empty() {
+        return ToolResult::ok("no background jobs");
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for (id, job) in map.iter_mut() {
+        let status = match job.child.try_wait() {
+            Ok(Some(st)) => format!("exited({:?})", st.code()),
+            Ok(None) => "running".to_string(),
+            Err(_) => "unknown".to_string(),
+        };
+        lines.push(format!(
+            "{}  {:<14}  {:<8}  log: {}  cmd: {}",
+            id,
+            status,
+            job.cwd.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+            job.log.display(),
+            truncate(&job.command, 100)
+        ));
+    }
+    ToolResult::ok(lines.join("\n"))
+}
+
+async fn run_plan(
+    sandbox: &Sandbox,
+    plan: ShellPlan,
+    cwd: &Path,
+    workspace: &Path,
+    timeout: Duration,
+    max: usize,
+) -> Result<ToolResult> {
+    let timeout = match &plan {
+        ShellPlan::Direct { program, args } => {
+            let mut parts = vec![program.clone()];
+            parts.extend(args.iter().cloned());
+            shell_timeout(&parts, timeout)
+        }
+        ShellPlan::Shell(line) => shell_timeout_for_command(line, timeout),
+    };
+    match sandbox {
+        Sandbox::Local => match plan {
+            ShellPlan::Direct { program, args } => run_cmd(&program, &args, cwd, timeout, max).await,
+            ShellPlan::Shell(line) => {
+                if cfg!(windows) {
+                    run_cmd("cmd", &["/C".to_string(), line], cwd, timeout, max).await
+                } else {
+                    run_cmd("sh", &["-c".to_string(), line], cwd, timeout, max).await
+                }
+            }
+        },
+        Sandbox::Docker { .. } => {
+            let ws = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+            let rel = cwd.strip_prefix(&ws).ok().map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+            match plan {
+                ShellPlan::Shell(line) => {
+                    let wrapped = if rel.is_empty() { line } else { format!("cd '{}' && {}", rel.replace('\'', "'\\''"), line) };
+                    run_sandboxed(sandbox, "sh", &["-c".to_string(), wrapped], &ws, timeout, max).await
+                }
+                ShellPlan::Direct { program, args } => {
+                    let mut inner = shell_quote_arg(&program);
+                    for a in &args {
+                        inner.push(' ');
+                        inner.push_str(&shell_quote_arg(a));
+                    }
+                    let wrapped = if rel.is_empty() { format!("exec {}", inner) } else { format!("cd '{}' && exec {}", rel.replace('\'', "'\\''"), inner) };
+                    run_sandboxed(sandbox, "sh", &["-c".to_string(), wrapped], &ws, timeout, max).await
+                }
+            }
+        }
+    }
+}
+
+/// JSON repair for malformed tool arguments: unwraps {"raw": "..."} or string
+/// arguments, strips code fences and parses loose JSON.
+fn parse_json_loose(s: &str) -> Option<Value> {
+    let trimmed = s.trim().trim_start_matches("```json").trim_start_matches("```").trim_end_matches("```").trim();
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        return Some(v);
+    }
+    let start = trimmed.find('{')?;
+    let end = trimmed.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    serde_json::from_str::<Value>(&trimmed[start..=end]).ok()
+}
+
+fn coerce_value(v: &Value, ty: Option<&str>) -> Option<Value> {
+    match ty {
+        Some("string") => match v {
+            Value::String(_) => None,
+            Value::Number(n) => Some(json!(n.to_string())),
+            Value::Bool(b) => Some(json!(b.to_string())),
+            Value::Array(arr) => Some(json!(arr.iter().map(|x| match x {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            }).collect::<Vec<_>>().join("\n"))),
+            _ => None,
+        },
+        Some("integer") => match v {
+            Value::Number(n) => n.as_i64().map(|_| v.clone()).or_else(|| n.as_f64().map(|f| json!(f as i64))),
+            Value::String(s) => s.trim().parse::<i64>().ok().map(|i| json!(i)).or_else(|| s.trim().parse::<f64>().ok().map(|f| json!(f as i64))),
+            Value::Bool(b) => Some(json!(if *b { 1 } else { 0 })),
+            _ => None,
+        },
+        Some("number") => match v {
+            Value::Number(_) => None,
+            Value::String(s) => s.trim().parse::<f64>().ok().map(|f| json!(f)),
+            Value::Bool(b) => Some(json!(if *b { 1 } else { 0 })),
+            _ => None,
+        },
+        Some("boolean") => match v {
+            Value::Bool(_) => None,
+            Value::String(s) => match s.trim().to_lowercase().as_str() {
+                "true" | "1" | "yes" | "on" => Some(json!(true)),
+                "false" | "0" | "no" | "off" => Some(json!(false)),
+                _ => None,
+            },
+            Value::Number(n) => n.as_i64().map(|i| json!(i != 0)),
+            _ => None,
+        },
+        Some("array") => match v {
+            Value::Array(_) => None,
+            Value::String(s) => parse_json_loose(s).filter(|x| x.is_array()),
+            Value::Object(_) => Some(Value::Array(vec![v.clone()])),
+            _ => None,
+        },
+        Some("object") => match v {
+            Value::Object(_) => None,
+            Value::String(s) => parse_json_loose(s).filter(|x| x.is_object()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Repair/normalize tool arguments before validation: unwrap raw JSON strings and
+/// coerce loose argument types (for example "3" -> 3, "true" -> true) using the
+/// tool's declared schema.
+pub fn normalize_arguments(name: &str, args: &Value) -> Value {
+    let mut val = args.clone();
+    if let Value::String(s) = &val {
+        val = parse_json_loose(s).unwrap_or_else(|| json!({"raw": s}));
+    }
+    if let Value::Object(map) = &val {
+        if let Some(raw) = map.get("raw").and_then(|v| v.as_str()) {
+            if let Some(parsed) = parse_json_loose(raw) {
+                if parsed.is_object() {
+                    val = parsed;
+                }
+            }
+        }
+    }
+    let def = match find_def(name) {
+        Some(d) => d,
+        None => return val,
+    };
+    let props = def.spec.parameters.get("properties").and_then(|v| v.as_object());
+    let Value::Object(mut obj) = val else {
+        return val;
+    };
+    if let Some(props) = props {
+        for (key, spec) in props {
+            if let Some(v) = obj.get(key).cloned() {
+                if let Some(fixed) = coerce_value(&v, spec.get("type").and_then(|t| t.as_str())) {
+                    obj.insert(key.clone(), fixed);
+                }
+            }
+        }
+    }
+    Value::Object(obj)
+}
+
+/// Credential-like file paths are blocked unless the objective explicitly asks for them.
+pub fn is_secret_path(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    let parts: Vec<&str> = normalized.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.iter().any(|p| matches!(*p, ".ssh" | ".aws" | ".gnupg" | ".kube")) {
+        return true;
+    }
+    parts.last().map(|n| crate::checkpoint::is_secret_name(n)).unwrap_or(false)
+}
+
+pub fn objective_allows_secrets(objective: &str) -> bool {
+    let lower = objective.to_lowercase();
+    ["secret", ".env", "environment variable", "api key", "apikey", "credential", "password", "private key", "secrets.toml", ".pem", ".key", "token"].iter().any(|w| lower.contains(w))
+}
+
+/// Redact common credential patterns from logs, tool outputs and stored records.
+pub fn redact_secrets(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        out.push_str(&redact_line(line));
+    }
+    out
+}
+
+fn sensitive_value_range(s: &str) -> Option<(usize, usize)> {
+    let lower = s.to_lowercase();
+    let keys = ["api_key", "apikey", "api-key", "access_token", "auth_token", "secret", "password", "passwd", "token", "authorization"];
+    let bytes = s.as_bytes();
+    let lb = lower.as_bytes();
+    let mut best: Option<(usize, usize)> = None;
+    for key in keys {
+        let mut from = 0usize;
+        while let Some(rel) = lower[from..].find(key) {
+            let kstart = from + rel;
+            let kend = kstart + key.len();
+            from = kend;
+            let before_ok = kstart == 0 || !(lb[kstart - 1].is_ascii_alphanumeric() || lb[kstart - 1] == b'_' || lb[kstart - 1] == b'-');
+            let after_ok = kend >= lb.len() || !(lb[kend].is_ascii_alphanumeric() || lb[kend] == b'_' || lb[kend] == b'-');
+            if !before_ok || !after_ok {
+                continue;
+            }
+            let mut p = kend;
+            while p < bytes.len() && (bytes[p] == b' ' || bytes[p] == b'\t') { p += 1; }
+            // Allow a closing quote between the key name and the separator: "token": "x".
+            if p < bytes.len() && (bytes[p] == b'"' || bytes[p] == b'\'') { p += 1; }
+            while p < bytes.len() && (bytes[p] == b' ' || bytes[p] == b'\t') { p += 1; }
+            if p >= bytes.len() || !(bytes[p] == b'=' || bytes[p] == b':') {
+                continue;
+            }
+            p += 1;
+            while p < bytes.len() && (bytes[p] == b' ' || bytes[p] == b'\t') { p += 1; }
+            let quote_char = if p < bytes.len() && (bytes[p] == b'"' || bytes[p] == b'\'') {
+                let q = bytes[p];
+                p += 1;
+                Some(q)
+            } else {
+                None
+            };
+            let vstart = p;
+            while p < bytes.len() {
+                let c = bytes[p];
+                if let Some(q) = quote_char {
+                    if c == q { break; }
+                } else if c.is_ascii_whitespace() || matches!(c, b',' | b';' | b'}' | b')' | b'"' | b'\'') {
+                    break;
+                }
+                p += 1;
+            }
+            let vend = p;
+            if vend > vstart {
+                let value = &s[vstart..vend];
+                if !value.is_empty() && value != "[REDACTED]" && value != "null" {
+                    if best.map(|(b, _)| vstart < b).unwrap_or(true) {
+                        best = Some((vstart, vend));
+                    }
+                }
+            }
+            break;
+        }
+    }
+    best
+}
+
+fn redact_line(line: &str) -> String {
+    let mut s = line.to_string();
+    // Known token prefixes.
+    for prefix in ["gsk_", "sk-", "AIza", "ghp_", "gho_", "github_pat_", "xoxb-", "xoxp-", "AKIA"] {
+        let mut search_from = 0usize;
+        while let Some(rel) = s[search_from..].find(prefix) {
+            let start = search_from + rel;
+            let boundary_ok = start == 0 || !s.as_bytes()[start - 1].is_ascii_alphanumeric();
+            let body_start = start + prefix.len();
+            let body_len = s[body_start..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                .map(|c| c.len_utf8())
+                .sum::<usize>();
+            if boundary_ok && body_len >= 6 {
+                let end = body_start + body_len;
+                s.replace_range(start..end, "[REDACTED]");
+                search_from = start + "[REDACTED]".len();
+            } else {
+                search_from = start + prefix.len();
+            }
+        }
+    }
+    // Bearer tokens.
+    let lower = s.to_lowercase();
+    if let Some(pos) = lower.find("bearer ") {
+        let vs = pos + "bearer ".len();
+        let vlen = s[vs..]
+            .chars()
+            .take_while(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | ',' | ';'))
+            .map(|c| c.len_utf8())
+            .sum::<usize>();
+        if vlen >= 6 {
+            s.replace_range(vs..vs + vlen, "[REDACTED]");
+        }
+    }
+    // key=value / "key": "value" patterns for sensitive names.
+    for _ in 0..16 {
+        match sensitive_value_range(&s) {
+            Some((a, b)) => s.replace_range(a..b, "[REDACTED]"),
+            None => break,
+        }
+    }
+    s
+}
+
+/// Build a compact repository overview: manifests, files with line counts and key symbols.
+pub fn build_repo_map(workspace: &Path, max_chars: usize) -> String {
+    let ws = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let skip = [".git", "target", "node_modules", ".evo", ".evo_tmp", "dist", "build", "__pycache__", "subagents", ".venv", "venv"];
+    let mut files: Vec<(String, u64)> = Vec::new();
+    let mut stack: Vec<(PathBuf, usize)> = vec![(ws.clone(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        if files.len() >= 400 || depth > 5 {
+            continue;
+        }
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let mut items: Vec<_> = entries.filter_map(|e| e.ok()).collect();
+        items.sort_by_key(|e| e.file_name());
+        for entry in items {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if path.is_dir() {
+                if !skip.contains(&name.as_str()) {
+                    stack.push((path, depth + 1));
+                }
+                continue;
+            }
+            if crate::checkpoint::is_secret_name(&name) {
+                continue;
+            }
+            let rel = path.strip_prefix(&ws).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+            let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            if len > 512 * 1024 {
+                continue;
+            }
+            files.push((rel, len));
+        }
+    }
+    files.sort();
+    let mut out = String::new();
+    out.push_str(&format!("Repository map: {} ({} files)\n", ws.display(), files.len()));
+    let manifests = ["Cargo.toml", "package.json", "pyproject.toml", "go.mod", "requirements.txt", "README.md", "Makefile"];
+    let mut found_manifest = false;
+    for (rel, _) in &files {
+        let base = rel.rsplit('/').next().unwrap_or(rel);
+        if manifests.contains(&base) && rel.matches('/').count() <= 1 {
+            if !found_manifest { out.push_str("Manifests:\n"); found_manifest = true; }
+            let path = ws.join(rel);
+            let summary = std::fs::read_to_string(&path).ok().map(|c| {
+                c.lines().filter(|l| !l.trim().is_empty()).take(6).map(|l| truncate(l.trim(), 100)).collect::<Vec<_>>().join(" | ")
+            }).unwrap_or_default();
+            out.push_str(&format!("  {}: {}\n", rel, truncate(&summary, 260)));
+        }
+    }
+    let code_ext = ["rs", "py", "js", "jsx", "ts", "tsx", "go", "java", "c", "h", "cpp", "cs", "rb", "php"];
+    let mut code_files: Vec<&(String, u64)> = files.iter().filter(|(r, _)| {
+        let ext = r.rsplit('.').next().unwrap_or("").to_lowercase();
+        code_ext.contains(&ext.as_str())
+    }).collect();
+    code_files.sort_by_key(|(_, len)| std::cmp::Reverse(*len));
+    code_files.truncate(60);
+    let mut symbol_budget = 18usize;
+    out.push_str("Files:\n");
+    for (rel, len) in &files {
+        if out.chars().count() > max_chars.saturating_sub(400) { out.push_str("  ... (map truncated)\n"); break; }
+        if code_files.iter().any(|(r, _)| r == rel) && symbol_budget > 0 && *len < 80_000 {
+            if let Ok(content) = std::fs::read_to_string(ws.join(rel)) {
+                let lines = content.lines().count();
+                let mut syms: Vec<String> = Vec::new();
+                for line in content.lines() {
+                    let t = line.trim_start();
+                    let is_sym = t.starts_with("pub fn ") || t.starts_with("fn ") || t.starts_with("pub struct ") || t.starts_with("struct ")
+                        || t.starts_with("pub enum ") || t.starts_with("enum ") || t.starts_with("pub trait ") || t.starts_with("trait ")
+                        || t.starts_with("def ") || t.starts_with("class ") || t.starts_with("function ") || t.starts_with("export ")
+                        || t.starts_with("async fn ") || t.starts_with("pub async fn ");
+                    if is_sym {
+                        let name = t.split(|c| c == '(' || c == '{' || c == ':' || c == ' ').filter(|s| !s.is_empty()).take(4).collect::<Vec<_>>().join(" ");
+                        if !name.is_empty() { syms.push(truncate(&name, 60)); }
+                        if syms.len() >= 5 { break; }
+                    }
+                }
+                if !syms.is_empty() {
+                    symbol_budget = symbol_budget.saturating_sub(1);
+                    out.push_str(&format!("  {} ({} lines): {}\n", rel, lines, syms.join("; ")));
+                    continue;
+                }
+            }
+        }
+        out.push_str(&format!("  {} ({} bytes)\n", rel, len));
+    }
+    truncate(&out, max_chars)
+}
+
+/// Detect the project's build/typecheck/test commands (depth <= 2).
+/// Returns (command, cwd relative to workspace, optional) pairs.
+pub fn detect_build_commands(workspace: &Path) -> Vec<(String, String)> {
+    fn dir_commands(ws: &Path, rel: &str) -> Vec<(String, String)> {
+        let mut found = Vec::new();
+        let cwd = if rel.is_empty() { ".".to_string() } else { rel.replace('\\', "/") };
+        let dir = if rel.is_empty() { ws.to_path_buf() } else { ws.join(rel) };
+        if dir.join("Cargo.toml").is_file() {
+            let cmd = if rel.is_empty() {
+                "cargo check --quiet".to_string()
+            } else {
+                format!("cargo check --quiet --manifest-path {}/Cargo.toml", rel.replace('\\', "/"))
+            };
+            found.push((cmd, ".".to_string()));
+        }
+        if let Ok(pkg) = std::fs::read_to_string(dir.join("package.json")) {
+            // Windows editors often save JSON with a UTF-8 BOM.
+            let pkg = pkg.trim_start_matches('\u{feff}');
+            if let Ok(v) = serde_json::from_str::<Value>(pkg) {
+                let scripts = v.get("scripts");
+                let has = |k: &str| scripts.and_then(|s| s.get(k)).and_then(|x| x.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false);
+                if has("test") {
+                    found.push(("npm test --silent".to_string(), cwd.clone()));
+                } else if has("typecheck") {
+                    found.push(("npm run typecheck --silent".to_string(), cwd.clone()));
+                } else if has("check") {
+                    found.push(("npm run check --silent".to_string(), cwd.clone()));
+                }
+            }
+        }
+        let has_python_tests = dir.join("tests").is_dir()
+            || dir.join("pytest.ini").is_file()
+            || std::fs::read_dir(&dir).ok().map(|rd| rd.filter_map(|e| e.ok()).any(|e| {
+                let n = e.file_name().to_string_lossy().to_string();
+                n.starts_with("test_") && n.ends_with(".py")
+            })).unwrap_or(false);
+        if has_python_tests && (dir.join("pyproject.toml").is_file() || dir.join("pytest.ini").is_file() || dir.join("setup.cfg").is_file() || dir.join("requirements.txt").is_file()) {
+            found.push(("pytest -q".to_string(), cwd.clone()));
+        }
+        if dir.join("go.mod").is_file() {
+            found.push(("go build ./...".to_string(), cwd));
+        }
+        found
+    }
+    let mut cmds: Vec<(String, String)> = Vec::new();
+    let ws = workspace.to_path_buf();
+    cmds.extend(dir_commands(&ws, ""));
+    if cmds.len() < 2 {
+        if let Ok(rd) = std::fs::read_dir(&ws) {
+            let mut subs: Vec<String> = rd.filter_map(|e| e.ok()).filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().to_string()).collect();
+            subs.sort();
+            for sub in subs {
+                if ["target", "node_modules", ".git", ".evo", ".evo_tmp", "dist", "build", "subagents", ".venv", "venv"].contains(&sub.as_str()) {
+                    continue;
+                }
+                cmds.extend(dir_commands(&ws, &sub));
+                if cmds.len() >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+    cmds.truncate(2);
+    cmds
+}
+
+/// Extract the most relevant error lines from build/test output (fallback: output tail).
+pub fn extract_diagnostics(output: &str, max_chars: usize) -> String {
+    let mut picked: Vec<String> = Vec::new();
+    for line in output.lines() {
+        let t = line.trim();
+        if t.is_empty() { continue; }
+        let lower = t.to_lowercase();
+        let hit = lower.starts_with("error")
+            || lower.starts_with("fatal")
+            || lower.contains("error[")
+            || lower.contains(" error:")
+            || lower.contains("failed")
+            || lower.contains("panicked at")
+            || lower.contains("assertion")
+            || lower.contains("traceback")
+            || t.starts_with("-->")
+            || lower.starts_with("test result:")
+            || lower.contains("cannot find")
+            || lower.contains("mismatched types")
+            || lower.contains("not found in")
+            || lower.contains("undefined");
+        if hit {
+            let l = truncate(t, 240);
+            if !picked.contains(&l) {
+                picked.push(l);
+            }
+            if picked.len() >= 14 { break; }
+        }
+    }
+    let mut out = if picked.is_empty() {
+        let tail = output.lines().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+        truncate(&tail, max_chars)
+    } else {
+        truncate(&picked.join("\n"), max_chars)
+    };
+    if out.trim().is_empty() { out = "(no output)".to_string(); }
+    out
+}
+
+fn search_dir(root: &Path, pattern: &str, max_matches: usize, max_file_bytes: u64, context: usize) -> Vec<String> {
     let needle = pattern.to_lowercase();
     let mut results: Vec<String> = Vec::new();
     let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
-    let skip = [".git", "target", "node_modules", ".evo", ".evo_tmp", "dist", "build", "__pycache__"];
+    let skip = [".git", "target", "node_modules", ".evo", ".evo_tmp", "dist", "build", "__pycache__", "subagents", ".venv", "venv"];
     while let Some((dir, depth)) = stack.pop() {
         if depth > 8 || results.len() >= max_matches {
             continue;
@@ -968,6 +2034,9 @@ fn search_dir(root: &Path, pattern: &str, max_matches: usize, max_file_bytes: u6
                 }
                 continue;
             }
+            if crate::checkpoint::is_secret_name(&name) {
+                continue;
+            }
             let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
             if name.to_lowercase().contains(&needle) {
                 results.push(format!("{} (name)", rel));
@@ -981,9 +2050,20 @@ fn search_dir(root: &Path, pattern: &str, max_matches: usize, max_file_bytes: u6
                 continue;
             }
             if let Ok(content) = std::fs::read_to_string(&path) {
-                for (ln, line) in content.lines().enumerate() {
+                let lines: Vec<&str> = content.lines().collect();
+                for (ln, line) in lines.iter().enumerate() {
                     if line.to_lowercase().contains(&needle) {
-                        results.push(format!("{}:{}: {}", rel, ln + 1, truncate(line.trim(), 200)));
+                        if context == 0 {
+                            results.push(format!("{}:{}: {}", rel, ln + 1, truncate(line.trim(), 200)));
+                        } else {
+                            let start = ln.saturating_sub(context);
+                            let end = (ln + context + 1).min(lines.len());
+                            results.push(format!("{}:{}:", rel, ln + 1));
+                            for i in start..end {
+                                let marker = if i == ln { ":" } else { "-" };
+                                results.push(format!("  {}{} {}", i + 1, marker, truncate(lines[i].trim(), 200)));
+                            }
+                        }
                         if results.len() >= max_matches {
                             break;
                         }
@@ -992,6 +2072,7 @@ fn search_dir(root: &Path, pattern: &str, max_matches: usize, max_file_bytes: u6
             }
         }
     }
+    results.truncate(max_matches);
     results
 }
 
@@ -1009,15 +2090,141 @@ pub async fn execute(name: &str, args: &Value, ctx: &ToolContext) -> ToolResult 
                 Some(p) => p,
                 None => return ToolResult::fail("missing argument 'path'"),
             };
-            let full = match resolve_path(&ctx.workspace, &path) {
+            let full = match resolve_read_path(&ctx.workspace, &path, ctx.outside_read_approved) {
                 Ok(p) => p,
                 Err(e) => return ToolResult::fail(e.to_string()),
             };
             let limit = args.get("max_chars").and_then(|v| v.as_u64()).unwrap_or(max as u64) as usize;
+            let cap = limit.min(max * 4).max(500);
+            let offset = args.get("offset").and_then(|v| v.as_u64()).map(|v| v.max(1) as usize);
+            let line_limit = args.get("limit").and_then(|v| v.as_u64()).map(|v| v.max(1) as usize);
             match std::fs::read_to_string(&full) {
-                Ok(text) => ToolResult::ok(truncate(&text, limit.min(max * 4))),
+                Ok(text) => {
+                    let total_lines = text.lines().count();
+                    let total_chars = text.chars().count();
+                    if offset.is_some() || line_limit.is_some() {
+                        let start = offset.unwrap_or(1);
+                        let take = line_limit.unwrap_or(200).min(1000);
+                        let lines: Vec<&str> = text.lines().collect();
+                        if lines.is_empty() {
+                            return ToolResult::ok(format!("{}: (empty file)", path));
+                        }
+                        if start > lines.len() {
+                            return ToolResult::fail(format!(
+                                "offset {} is past the end of '{}' ({} lines)",
+                                start, path, lines.len()
+                            ));
+                        }
+                        let end = (start - 1 + take).min(lines.len());
+                        let mut out = format!("{} (lines {}-{} of {}):\n", path, start, end, total_lines);
+                        for i in (start - 1)..end {
+                            out.push_str(&format!("{}: {}\n", i + 1, truncate(lines[i], 600)));
+                        }
+                        if end < lines.len() {
+                            out.push_str(&format!(
+                                "... ({} more lines; next offset={})",
+                                lines.len() - end,
+                                end + 1
+                            ));
+                        }
+                        ToolResult::ok(truncate(&out, cap))
+                    } else if total_chars > cap {
+                        let head = truncate(&text, cap);
+                        ToolResult::ok(format!(
+                            "{}\n[truncated at {} chars; use offset/limit to page through the file ({} lines, {} chars total)]",
+                            head, cap, total_lines, total_chars
+                        ))
+                    } else {
+                        ToolResult::ok(text)
+                    }
+                }
                 Err(e) => ToolResult::fail(format!("cannot read '{}': {}", path, e)),
             }
+        }
+        "fs_edit" => {
+            let path = match arg_str(args, "path") {
+                Some(p) => p,
+                None => return ToolResult::fail("missing argument 'path'"),
+            };
+            let old_string = match arg_str(args, "old_string") {
+                Some(s) if !s.is_empty() => s,
+                _ => return ToolResult::fail("missing or empty argument 'old_string'"),
+            };
+            let new_string = match arg_str(args, "new_string") {
+                Some(s) => s,
+                None => return ToolResult::fail("missing argument 'new_string' (may be an empty string)"),
+            };
+            let replace_all = args.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
+            let full = match resolve_path(&ctx.workspace, &path) {
+                Ok(p) => p,
+                Err(e) => return ToolResult::fail(e.to_string()),
+            };
+            let content = match std::fs::read_to_string(&full) {
+                Ok(c) => c,
+                Err(e) => return ToolResult::fail(format!("cannot read '{}': {}", path, e)),
+            };
+            // Try exact text first, then an alternate line-ending form.
+            let mut old_use = old_string.clone();
+            let mut new_use = new_string.clone();
+            let mut count = content.matches(&old_use).count();
+            if count == 0 {
+                let alt_old = if content.contains("\r\n") {
+                    old_string.replace("\r\n", "\n").replace('\n', "\r\n")
+                } else {
+                    old_string.replace("\r\n", "\n")
+                };
+                if alt_old != old_use {
+                    let c = content.matches(&alt_old).count();
+                    if c > 0 {
+                        old_use = alt_old;
+                        new_use = if content.contains("\r\n") {
+                            new_string.replace("\r\n", "\n").replace('\n', "\r\n")
+                        } else {
+                            new_string.replace("\r\n", "\n")
+                        };
+                        count = c;
+                    }
+                }
+            }
+            if count == 0 {
+                let hint = content
+                    .lines()
+                    .enumerate()
+                    .find(|(_, l)| !old_string.lines().next().map(|f| f.trim().is_empty()).unwrap_or(true) && l.trim() == old_string.lines().next().unwrap_or("").trim())
+                    .map(|(i, _)| format!(" Closest line with similar text is line {}.", i + 1))
+                    .unwrap_or_default();
+                return ToolResult::fail(format!(
+                    "old_string was not found in '{}'. Read the file again with fs_read and copy the exact text including indentation and whitespace.{}",
+                    path, hint
+                ));
+            }
+            if count > 1 && !replace_all {
+                let mut at: Vec<String> = Vec::new();
+                for (pos, _) in content.match_indices(&old_use).take(6) {
+                    let line = content[..pos].lines().count() + 1;
+                    at.push(line.to_string());
+                }
+                return ToolResult::fail(format!(
+                    "old_string matches {} times in '{}' (lines {}). Add more surrounding context to make it unique, or set replace_all=true.",
+                    count,
+                    path,
+                    at.join(", ")
+                ));
+            }
+            let updated = if replace_all {
+                content.replace(&old_use, &new_use)
+            } else {
+                content.replacen(&old_use, &new_use, 1)
+            };
+            if let Err(e) = std::fs::write(&full, updated.as_bytes()) {
+                return ToolResult::fail(format!("cannot write '{}': {}", path, e));
+            }
+            let before_lines = content.lines().count();
+            let after_lines = updated.lines().count();
+            ToolResult::ok(format!(
+                "edited {}: replaced {} occurrence(s) ({} lines -> {} lines, {} bytes)",
+                path, count, before_lines, after_lines, updated.len()
+            ))
         }
         "fs_write" => {
             let path = match arg_str(args, "path") {
@@ -1050,7 +2257,7 @@ pub async fn execute(name: &str, args: &Value, ctx: &ToolContext) -> ToolResult 
         }
         "fs_list" => {
             let rel = arg_str(args, "path").unwrap_or_else(|| ".".into());
-            let full = match resolve_path(&ctx.workspace, &rel) {
+            let full = match resolve_read_path(&ctx.workspace, &rel, ctx.outside_read_approved) {
                 Ok(p) => p,
                 Err(e) => return ToolResult::fail(e.to_string()),
             };
@@ -1084,23 +2291,62 @@ pub async fn execute(name: &str, args: &Value, ctx: &ToolContext) -> ToolResult 
                 Ok(p) => p,
                 Err(e) => return ToolResult::fail(e.to_string()),
             };
-            let matches = search_dir(&full, &pattern, 40, 512 * 1024);
+            let context = args.get("context").and_then(|v| v.as_u64()).unwrap_or(0).min(5) as usize;
+            let max_matches = args.get("max_matches").and_then(|v| v.as_u64()).unwrap_or(40).clamp(1, 200) as usize;
+            let matches = search_dir(&full, &pattern, max_matches, 512 * 1024, context);
             if matches.is_empty() {
                 ToolResult::ok(format!("no matches for '{}' under {}", pattern, rel))
             } else {
                 ToolResult::ok(truncate(&matches.join("\n"), max))
             }
         }
+        "repo_map" => {
+            let cap = args.get("max_chars").and_then(|v| v.as_u64()).unwrap_or(3000).clamp(500, max.max(500) as u64) as usize;
+            ToolResult::ok(build_repo_map(&ctx.workspace, cap))
+        }
+        "update_plan" => ToolResult::fail("update_plan is handled by the agent runtime"),
         "shell" => {
+            let action = arg_str(args, "action").unwrap_or_else(|| "run".to_string()).to_lowercase();
+            match action.as_str() {
+                "list" => return list_background_jobs(),
+                "logs" => {
+                    let id = match arg_str(args, "job_id") {
+                        Some(i) if !i.trim().is_empty() => i,
+                        _ => return ToolResult::fail("action=\"logs\" requires 'job_id'"),
+                    };
+                    return background_logs(&id);
+                }
+                "stop" | "kill" => {
+                    let id = match arg_str(args, "job_id") {
+                        Some(i) if !i.trim().is_empty() => i,
+                        _ => return ToolResult::fail("action=\"stop\" requires 'job_id'"),
+                    };
+                    return stop_background_job(&id);
+                }
+                _ => {}
+            }
             let command = match arg_str(args, "command") {
                 Some(c) => c,
                 None => return ToolResult::fail("missing argument 'command'"),
             };
-            let parts = match shell_validate(&command) {
+            let plan = match shell_plan(&command) {
                 Ok(p) => p,
                 Err(e) => return ToolResult::fail(format!("command rejected: {}", e)),
             };
-            match run_sandboxed(&ctx.sandbox, &parts[0], &parts[1..], &ctx.workspace, ctx.timeout, max).await {
+            let cwd_rel = arg_str(args, "cwd").unwrap_or_else(|| ".".to_string());
+            let cwd = match resolve_path(&ctx.workspace, &cwd_rel) {
+                Ok(p) if p.is_dir() => p,
+                Ok(p) => return ToolResult::fail(format!("cwd '{}' is not a directory ({})", cwd_rel, p.display())),
+                Err(e) => return ToolResult::fail(format!("invalid cwd '{}': {}", cwd_rel, e)),
+            };
+            let background = args.get("background").and_then(|v| v.as_bool()).unwrap_or(false);
+            if background {
+                if !matches!(ctx.sandbox, Sandbox::Local) {
+                    return ToolResult::fail("background jobs are only supported with the local sandbox");
+                }
+                return spawn_background_job(plan, &cwd, &ctx.workspace);
+            }
+            match run_plan(&ctx.sandbox, plan, &cwd, &ctx.workspace, ctx.timeout, max).await {
                 Ok(r) => r,
                 Err(e) => ToolResult::fail(format!("shell error: {}", e)),
             }
@@ -1186,7 +2432,8 @@ pub async fn execute(name: &str, args: &Value, ctx: &ToolContext) -> ToolResult 
                 Ok(resp) => {
                     let status = resp.status();
                     let body = resp.text().await.unwrap_or_default();
-                    let out = format!("HTTP {}\n{}", status.as_u16(), truncate(&body, max));
+                    let cap = max.min(4000);
+                    let out = format!("HTTP {}\n{}", status.as_u16(), truncate(&body, cap));
                     ToolResult { output: out, success: status.is_success() }
                 }
                 Err(e) => ToolResult::fail(format!("request failed: {}", e)),
@@ -1198,7 +2445,28 @@ pub async fn execute(name: &str, args: &Value, ctx: &ToolContext) -> ToolResult 
 
 #[cfg(test)]
 mod tests {
-    use super::html_to_text;
+    use super::*;
+    use crate::config::Config;
+    use serde_json::json;
+    use std::time::Duration;
+
+    fn tmp_ws(name: &str) -> std::path::PathBuf {
+        let ws = std::env::temp_dir().join(format!("evo_tools_test_{}_{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        ws
+    }
+
+    fn ctx_for(ws: &std::path::Path) -> ToolContext {
+        ToolContext {
+            workspace: ws.to_path_buf(),
+            timeout: Duration::from_secs(30),
+            max_output_chars: 6000,
+            sandbox: Sandbox::Local,
+            browser_timeout: Duration::from_secs(5),
+            outside_read_approved: false,
+        }
+    }
 
     #[test]
     fn html_to_text_strips_scripts_and_tags() {
@@ -1210,5 +2478,263 @@ mod tests {
         assert!(t.contains("One\nTwo") || t.contains("One") && t.contains("Two"));
         assert!(!t.contains("alert"));
         assert!(!t.contains("color:red"));
+    }
+
+    #[test]
+    fn shell_plan_covers_allowlist_and_approval_tiers() {
+        // Allowlisted dev commands parse; installs are allowed but need approval.
+        assert!(matches!(shell_plan("cargo new zip_chunk_extractor").unwrap(), ShellPlan::Direct { .. }));
+        assert!(shell_plan("cargo install evil").is_ok());
+        assert!(!shell_auto_approved("cargo install evil"));
+        assert!(!shell_auto_approved("cargo build --release"));
+        assert!(shell_auto_approved("cargo check"));
+        assert!(shell_auto_approved("cargo test --quiet"));
+        assert!(shell_auto_approved("git status"));
+        assert!(shell_auto_approved("git diff"));
+        assert!(shell_auto_approved("git log --oneline -5"));
+        assert!(!shell_auto_approved("git push origin main"));
+        assert!(shell_auto_approved("npm test"));
+        assert!(!shell_auto_approved("npm install left-pad"));
+        assert!(!shell_auto_approved("rm -rf src"));
+        assert!(shell_plan("mkdir src/sub").is_ok());
+        // Non-allowlisted programs are rejected, including inside chained commands.
+        assert!(shell_plan("python -c 'print(1)'").is_err());
+        assert!(shell_plan("cargo test && python -m pytest").is_err());
+        assert!(shell_plan("echo hi; evil.exe").is_err());
+        // Pipes/redirects/chaining with allowlisted segments go through the shell.
+        assert!(matches!(shell_plan("cargo test 2>&1 | tail -20").unwrap(), ShellPlan::Shell(_)));
+        assert!(shell_auto_approved("ls | grep foo"));
+        assert!(!shell_auto_approved("echo hi > out.txt"));
+        assert!(!shell_auto_approved("ls && rm -rf build"));
+        assert!(!shell_auto_approved("cat file | tee out.txt"));
+    }
+
+    #[test]
+    fn normalize_arguments_unwraps_raw_json_and_coerces_types() {
+        let raw = json!({"raw": "{\"path\": \"a.txt\", \"offset\": \"2\"}"});
+        let fixed = normalize_arguments("fs_read", &raw);
+        assert_eq!(fixed["path"], "a.txt");
+        assert_eq!(fixed["offset"], 2);
+        let loose = normalize_arguments("fs_read", &json!({"path": "a.txt", "limit": "10", "max_chars": "500"}));
+        assert_eq!(loose["limit"], 10);
+        assert_eq!(loose["max_chars"], 500);
+        let bools = normalize_arguments("fs_edit", &json!({"path": "a.rs", "old_string": "a", "new_string": "b", "replace_all": "true"}));
+        assert_eq!(bools["replace_all"], true);
+        // Unknown extra keys are preserved and string values are untouched.
+        let keep = normalize_arguments("fs_read", &json!({"path": "123", "extra": {"x": 1}}));
+        assert_eq!(keep["path"], "123");
+        assert_eq!(keep["extra"]["x"], 1);
+    }
+
+    #[test]
+    fn permission_modes_and_allowed_tools_are_enforced_by_policy() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.permission_mode, "ask");
+        assert!(check_policy(&cfg, "fs_read").allowed);
+        assert!(!check_policy(&cfg, "fs_read").needs_approval);
+        assert!(check_policy(&cfg, "fs_write").needs_approval);
+        assert!(check_policy(&cfg, "fs_edit").needs_approval);
+        // read-only blocks every mutating tool.
+        cfg.permission_mode = "read-only".into();
+        assert!(check_policy(&cfg, "fs_read").allowed);
+        assert!(!check_policy(&cfg, "fs_write").allowed);
+        assert!(!check_policy(&cfg, "fs_edit").allowed);
+        assert!(!check_policy(&cfg, "shell").allowed);
+        // workspace-write: reads/writes free, shell/python still need approval.
+        cfg.permission_mode = "workspace-write".into();
+        assert!(check_policy(&cfg, "fs_edit").allowed);
+        assert!(!check_policy(&cfg, "fs_edit").needs_approval);
+        assert!(check_policy(&cfg, "shell").needs_approval);
+        // full-auto: no approvals.
+        cfg.permission_mode = "full-auto".into();
+        assert!(!check_policy(&cfg, "shell").needs_approval);
+        assert!(!check_policy(&cfg, "fs_edit").needs_approval);
+        // allowed_tools persists approval for a specific tool in ask mode.
+        cfg.permission_mode = "ask".into();
+        cfg.allowed_tools = vec!["shell".into()];
+        assert!(!check_policy(&cfg, "shell").needs_approval);
+        assert!(check_policy(&cfg, "fs_edit").needs_approval);
+    }
+
+    #[test]
+    fn secret_paths_are_blocked_and_secrets_are_redacted() {
+        assert!(is_secret_path(".env"));
+        assert!(is_secret_path("config/.env.local"));
+        assert!(is_secret_path("certs/server.pem"));
+        assert!(is_secret_path("keys/private.key"));
+        assert!(is_secret_path("secrets.toml"));
+        assert!(is_secret_path(".ssh/id_rsa"));
+        assert!(is_secret_path("C:\\Users\\me\\.aws\\credentials"));
+        assert!(!is_secret_path(".env.example"));
+        assert!(!is_secret_path("src/main.rs"));
+        assert!(objective_allows_secrets("read the .env file and explain the variables"));
+        assert!(!objective_allows_secrets("fix the bug in calc.py"));
+
+        let s = "config: api_key=gsk_abcdef1234567890 and Authorization: Bearer abcdef123456";
+        let r = redact_secrets(s);
+        assert!(!r.contains("gsk_abcdef1234567890"), "got: {}", r);
+        assert!(!r.contains("abcdef123456"), "got: {}", r);
+        assert!(r.contains("[REDACTED]"), "got: {}", r);
+        assert_eq!(redact_secrets("nothing secret here"), "nothing secret here");
+        let env = "OPENAI_API_KEY=sk-proj-abcdef1234567890";
+        assert!(!redact_secrets(env).contains("sk-proj-abcdef1234567890"));
+        let json_line = r#"{"token": "abc123def456", "name": "x"}"#;
+        assert!(!redact_secrets(json_line).contains("abc123def456"));
+        assert_eq!(redact_secrets("line1\nline2"), "line1\nline2");
+    }
+
+    #[test]
+    fn repo_map_lists_symbols_and_skips_secret_files() {
+        let ws = tmp_ws("repo_map");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n").unwrap();
+        std::fs::write(ws.join("src/lib.rs"), "pub fn hello() {}\npub struct Widget;\n").unwrap();
+        std::fs::write(ws.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(ws.join(".env"), "SECRET=1\n").unwrap();
+        let map = build_repo_map(&ws, 3000);
+        assert!(map.contains("src/lib.rs"), "map: {}", map);
+        assert!(map.contains("hello"), "map: {}", map);
+        assert!(map.contains("Cargo.toml"), "map: {}", map);
+        assert!(!map.contains(".env"), "map: {}", map);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn build_command_detection_and_diagnostics_extraction() {
+        let ws = tmp_ws("build_detect");
+        std::fs::write(ws.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n").unwrap();
+        let cmds = detect_build_commands(&ws);
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0].0, "cargo check --quiet");
+        assert_eq!(cmds[0].1, ".");
+        let _ = std::fs::remove_dir_all(&ws);
+
+        let ws2 = tmp_ws("build_detect_npm");
+        std::fs::write(ws2.join("package.json"), "\u{feff}{\"scripts\": {\"test\": \"vitest run\"}}").unwrap();
+        let cmds2 = detect_build_commands(&ws2);
+        assert!(cmds2.iter().any(|(c, cwd)| c == "npm test --silent" && cwd == "."), "cmds: {:?}", cmds2);
+        let _ = std::fs::remove_dir_all(&ws2);
+
+        let ws3 = tmp_ws("build_detect_empty");
+        assert!(detect_build_commands(&ws3).is_empty());
+        let _ = std::fs::remove_dir_all(&ws3);
+
+        let full = "Compiling demo v0.1.0\nerror[E0425]: cannot find value 'x' in this scope\n  --> src/main.rs:3:5\nwarning: unused variable\ntest result: FAILED. 1 passed; 2 failed\nmore boring output\n";
+        let diag = extract_diagnostics(full, 1200);
+        assert!(diag.contains("error[E0425]"), "diag: {}", diag);
+        assert!(diag.contains("test result: FAILED"), "diag: {}", diag);
+        assert!(!diag.contains("Compiling demo"), "diag: {}", diag);
+    }
+
+    #[tokio::test]
+    async fn fs_edit_requires_unique_match_and_respects_replace_all() {
+        let ws = tmp_ws("fs_edit");
+        std::fs::write(ws.join("a.txt"), "alpha\nbeta\nalpha\n").unwrap();
+        let ctx = ctx_for(&ws);
+        let r = execute("fs_edit", &json!({"path": "a.txt", "old_string": "alpha", "new_string": "gamma"}), &ctx).await;
+        assert!(!r.success, "non-unique edit must fail: {}", r.output);
+        assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "alpha\nbeta\nalpha\n");
+        let r = execute("fs_edit", &json!({"path": "a.txt", "old_string": "alpha", "new_string": "gamma", "replace_all": true}), &ctx).await;
+        assert!(r.success, "{}", r.output);
+        assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "gamma\nbeta\ngamma\n");
+        let r = execute("fs_edit", &json!({"path": "a.txt", "old_string": "beta", "new_string": "delta"}), &ctx).await;
+        assert!(r.success, "{}", r.output);
+        assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "gamma\ndelta\ngamma\n");
+        let r = execute("fs_edit", &json!({"path": "a.txt", "old_string": "missing", "new_string": "x"}), &ctx).await;
+        assert!(!r.success);
+        assert!(r.output.contains("not found"), "{}", r.output);
+        let r = execute("fs_edit", &json!({"path": "a.txt", "old_string": "delta", "new_string": ""}), &ctx).await;
+        assert!(r.success, "{}", r.output);
+        assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "gamma\n\ngamma\n");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn fs_read_pages_lines_and_fs_search_returns_context() {
+        let ws = tmp_ws("fs_paging");
+        let mut content = String::new();
+        for i in 1..=30 {
+            if i == 15 {
+                content.push_str("line 15 needle here\n");
+            } else {
+                content.push_str(&format!("line {}\n", i));
+            }
+        }
+        std::fs::write(ws.join("long.txt"), &content).unwrap();
+        std::fs::write(ws.join(".env"), "needle=secret\n").unwrap();
+        let ctx = ctx_for(&ws);
+        let r = execute("fs_read", &json!({"path": "long.txt", "offset": 14, "limit": 3}), &ctx).await;
+        assert!(r.success, "{}", r.output);
+        assert!(r.output.contains("lines 14-16 of 30"), "{}", r.output);
+        assert!(r.output.contains("14: line 14"), "{}", r.output);
+        assert!(r.output.contains("15: line 15 needle here"), "{}", r.output);
+        assert!(r.output.contains("next offset=17"), "{}", r.output);
+        let r = execute("fs_search", &json!({"pattern": "needle", "context": 2}), &ctx).await;
+        assert!(r.success, "{}", r.output);
+        assert!(r.output.contains("long.txt:15:"), "{}", r.output);
+        assert!(r.output.contains("14- line 14"), "{}", r.output);
+        assert!(r.output.contains("16- line 16"), "{}", r.output);
+        assert!(!r.output.contains(".env"), "secret file must be skipped: {}", r.output);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn head_tail_truncation_keeps_compile_errors_at_the_tail() {
+        let mut s = "start-marker\n".to_string();
+        s.push_str(&"x".repeat(5000));
+        s.push_str("\nerror[E0599]: no method named entries\n");
+        let out = truncate_head_tail(&s, 1000);
+        assert!(out.chars().count() <= 1000, "got {} chars", out.chars().count());
+        assert!(out.contains("start-marker"));
+        assert!(out.contains("error[E0599]"));
+        assert!(out.contains("chars omitted"));
+        // Short output is untouched.
+        assert_eq!(truncate_head_tail("hello", 100), "hello");
+    }
+
+    #[test]
+    fn outside_paths_are_detected_and_only_readable_when_approved() {
+        assert!(path_outside_workspace("/etc/hosts"));
+        assert!(path_outside_workspace("C:\\Users\\me\\.cargo\\file.rs"));
+        assert!(path_outside_workspace("../sibling/file.rs"));
+        assert!(!path_outside_workspace("src/main.rs"));
+        let ws = std::env::temp_dir();
+        // Without approval, '..' and absolute paths are rejected.
+        assert!(resolve_read_path(&ws, "../outside.txt", false).is_err());
+        assert!(resolve_read_path(&ws, "C:\\Windows\\win.ini", false).is_err());
+        // With approval, the resolver accepts the outside path.
+        assert!(resolve_read_path(&ws, "C:\\Windows\\win.ini", true).is_ok());
+    }
+
+    #[tokio::test]
+    async fn run_cmd_is_interrupted_by_cancel_request() {
+        let _lock = crate::cancel::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::cancel::clear();
+        let cwd = std::env::temp_dir();
+        let args = vec!["-e".to_string(), "setTimeout(() => {}, 30000)".to_string()];
+        let handle = tokio::spawn(async move {
+            run_cmd("node", &args, &cwd, Duration::from_secs(30), 2000).await
+        });
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        crate::cancel::request();
+        let res = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("run_cmd did not return after cancellation")
+            .unwrap()
+            .unwrap();
+        crate::cancel::clear();
+        assert!(!res.success);
+        assert!(res.output.contains("cancelled by user (Esc)"), "unexpected output: {}", res.output);
+    }
+
+    #[test]
+    fn build_commands_get_a_longer_timeout() {
+        let base = Duration::from_secs(60);
+        let parts = |s: &str| s.split_whitespace().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(shell_timeout(&parts("cargo test"), base), Duration::from_secs(300));
+        assert_eq!(shell_timeout(&parts("cargo build --release"), base), Duration::from_secs(300));
+        assert_eq!(shell_timeout(&parts("npm install"), base), Duration::from_secs(300));
+        assert_eq!(shell_timeout(&parts("echo hi"), base), base);
+        assert_eq!(shell_timeout(&parts("cargo --version"), base), base);
     }
 }

@@ -167,6 +167,8 @@ You can switch provider and API key inside the chat with `/change-provider`. Use
 - `evo serve` — start the web dashboard at <http://127.0.0.1:8787/>.
 - `evo tool fs_list` — run one tool by hand, for testing.
 - `evo tools` — list all tools and their permission class.
+- Press `Esc` during a running task (interactive terminal on Windows) to cancel it. EVO interrupts the current model or tool call, saves the partial state, and lets you resume later with `/continue` or `evo tasks resume <id>`.
+- In chat, mention `@path/to/file` to attach that file's contents to your message (up to 4 files).
 
 ### Chat commands
 
@@ -178,6 +180,13 @@ Type `/` to see live suggestions, or use `/help` inside the chat.
 | `/models` | List models for the current provider and switch to another model. |
 | `/effort` | Show or set the thinking effort for the current model. Works only on models that support it. |
 | `/usage` | Show the current configuration and usage details for the current provider. |
+| `/continue` | Resume the latest paused, failed or cancelled task in this session (for example after pressing Esc). |
+| `/plan` | Show the latest task's plan and step statuses. |
+| `/diff` | Show workspace changes made by the latest task. |
+| `/undo` | Restore the workspace to before the latest task's edits. |
+| `/cost` | Show token usage per provider for today and all time. |
+| `/status` | Show the active session, model, permissions and auto-build setting. |
+| `/compact` | Summarize old chat history to free context. |
 | `/yes` | Turn auto-approve for tools on or off. |
 | `/clear` | Clear the screen and the chat history. |
 | `/help` | Show the command list. |
@@ -185,7 +194,8 @@ Type `/` to see live suggestions, or use `/help` inside the chat.
 
 ### Other commands
 
-- `evo tasks list`, `show <id>`, `pause <id>`, `cancel <id>`, `resume <id>` — manage long tasks.
+- `evo tasks list`, `show <id>`, `pause <id>`, `cancel <id>`, `resume <id>` — manage long tasks. Paused, failed and cancelled (Esc) tasks keep their saved state and can be resumed. Add `--wait` to `resume` to sleep until a paused task's recorded quota reset time.
+- `evo tasks diff [id]`, `evo tasks undo [id]` — show or revert workspace changes made by a task (defaults to the latest task). Snapshots are taken automatically before edits.
 - `evo memory search <text>`, `list`, `add`, `reindex` — manage memory and vectors.
 - `evo skills list`, `show <id>`, `test <id>` — manage learned skills.
 - `evo evolution list`, `show <id>`, `approve <id>`, `reject <id>`, `rollback` — review and apply self-improvements.
@@ -211,6 +221,11 @@ Useful keys:
 | `max_context_chars` | `60000` | Context size before auto-compaction starts. |
 | `auto_compact` | `true` | Summarize old chat history when the context fills. |
 | `require_approval` | `true` | Ask before write, shell, browser and other risky tools. |
+| `permission_mode` | `ask` | `ask`, `read-only` (no edits or shell), `workspace-write` (edits free, shell asks), or `full-auto` (no prompts). |
+| `allowed_tools` | `[]` | Comma-separated tool names approved with "always" in chat; they skip approval prompts. |
+| `auto_build` | `true` | Run detected build/test commands after file edits and feed failures back to the model. |
+| `auto_fallback` | `true` | Fall back to other providers that have keys configured when the active one is rate-limited. |
+| `restore_on_unverified` | `false` | Restore the pre-task snapshot automatically when verification rejects a completion (otherwise EVO prints an undo hint). |
 | `allow_desktop` | `true` | Allow desktop tools (Windows only). |
 | `allow_subagents` | `true` | Allow subagents and swarms. |
 | `sandbox` | `local` | `local` runs on your machine. `docker` runs in a container. |

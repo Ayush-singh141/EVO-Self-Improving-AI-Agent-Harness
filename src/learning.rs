@@ -20,12 +20,26 @@ fn string_array(v: &Value, key: &str) -> Vec<String> {
 }
 
 fn extract_json(text: &str) -> Option<Value> {
-    let start = text.find('{')?;
-    let end = text.rfind('}')?;
+    let mut cleaned = String::new();
+    let mut rest = text;
+    while let Some(s) = rest.find("<think>") {
+        cleaned.push_str(&rest[..s]);
+        let after = &rest[s + "<think>".len()..];
+        match after.find("</think>") {
+            Some(e) => rest = &after[e + "</think>".len()..],
+            None => {
+                rest = "";
+                break;
+            }
+        }
+    }
+    cleaned.push_str(rest);
+    let start = cleaned.find('{')?;
+    let end = cleaned.rfind('}')?;
     if end <= start {
         return None;
     }
-    serde_json::from_str::<Value>(&text[start..=end]).ok()
+    serde_json::from_str::<Value>(&cleaned[start..=end]).ok()
 }
 
 fn parse_reflection(task_id: &str, text: &str, success_fallback: bool, verified_fallback: bool) -> Option<ReflectionRecord> {
@@ -107,8 +121,10 @@ semantic_facts (array of durable, general facts learned). Do not invent evidence
             verified,
             truncate(trajectory, 12000)
         ));
+        let mut req = crate::providers::ChatRequest::simple(vec![sys, user]);
+        req.max_tokens = Some(1024);
         let spinner = crate::ui::Spinner::start("Reflecting on the run");
-        let reflection_text = r.complete(vec![sys, user]).await;
+        let reflection_text = r.chat(req).await.map(|(resp, _, _)| resp.content.unwrap_or_default());
         drop(spinner);
         if let Ok(text) = reflection_text {
             if let Some(rec) = parse_reflection(task_id, &text, success, verified) {

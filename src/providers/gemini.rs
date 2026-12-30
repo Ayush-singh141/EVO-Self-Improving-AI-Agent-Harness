@@ -92,8 +92,25 @@ fn convert_messages(messages: &[Message]) -> (String, Vec<Value>) {
             }
             Role::User => {
                 let part = json!({"text": m.content.clone().unwrap_or_default()});
-                // Merge into previous user contents to keep roles alternating where possible.
-                contents.push(json!({"role": "user", "parts": [part]}));
+                // Merge consecutive user text turns so roles stay alternating after resume/compaction.
+                let merged = contents.last_mut().map(|last| {
+                    let is_text_user = last["role"] == "user"
+                        && last["parts"]
+                            .as_array()
+                            .and_then(|a| a.first())
+                            .map(|p| p.get("functionResponse").is_none())
+                            .unwrap_or(false);
+                    if is_text_user {
+                        if let Some(arr) = last["parts"].as_array_mut() {
+                            arr.push(part.clone());
+                            return true;
+                        }
+                    }
+                    false
+                });
+                if merged != Some(true) {
+                    contents.push(json!({"role": "user", "parts": [part]}));
+                }
             }
             Role::Assistant => {
                 let mut parts: Vec<Value> = Vec::new();

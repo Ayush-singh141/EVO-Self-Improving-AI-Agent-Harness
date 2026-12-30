@@ -199,6 +199,19 @@ enum TasksCmd {
         json: bool,
         #[arg(long)]
         max_steps: Option<u32>,
+        /// Wait until the recorded quota reset time (resume_after) before resuming
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Show workspace changes made by a task relative to its snapshot
+    Diff {
+        /// Task id (default: latest task)
+        id: Option<String>,
+    },
+    /// Restore the workspace to the snapshot taken before a task's edits
+    Undo {
+        /// Task id (default: latest task)
+        id: Option<String>,
     },
 }
 
@@ -922,6 +935,166 @@ fn apply_overrides(mut cfg: Config, args: &RunArgs) -> Result<Config> {
     Ok(cfg)
 }
 
+/// Resolve an optional task id to a task record (default: most recent task).
+fn resolve_task(store: &Store, id: Option<&str>) -> Result<db::TaskRecord> {
+    match id {
+        Some(id) => store
+            .get_task(id)?
+            .ok_or_else(|| anyhow!("task '{}' not found", id)),
+        None => store
+            .latest_task_any()?
+            .ok_or_else(|| anyhow!("no tasks found yet")),
+    }
+}
+
+/// `/cost` chat command: token usage per provider for today and all time.
+fn cost_chat(store: &Store) -> Result<()> {
+    let all = store.usage_by_provider(None)?;
+    let today_key = chrono::Utc::now().format("%Y-%m-%dT00:00:00").to_string();
+    let day = store.usage_by_provider(Some(&today_key))?;
+    println!();
+    println!("  {} {}", ui::accent("✻ cost"), ui::dim("(tokens tracked by EVO)"));
+    if all.is_empty() {
+        println!("    {}", ui::dim("no model calls recorded yet; tracking starts with the next model call"));
+        println!();
+        return Ok(());
+    }
+    let mut t_calls = 0u64;
+    let mut t_in = 0u64;
+    let mut t_out = 0u64;
+    let mut t_total = 0u64;
+    let mut d_calls = 0u64;
+    let mut d_total = 0u64;
+    for a in &all {
+        let day_row = day.iter().find(|d| d.0 == a.0);
+        let (_, dc, din, dout, dt) = day_row.cloned().unwrap_or((a.0.clone(), 0, 0, 0, 0));
+        println!(
+            "    {:<12} today {:>5} calls {:>10} tokens ({} in + {} out) · all {:>5} calls {:>10} tokens ({} in + {} out)",
+            a.0, dc, dt, din, dout, a.1, a.4, a.2, a.3
+        );
+        t_calls += a.1;
+        t_in += a.2;
+        t_out += a.3;
+        t_total += a.4;
+        d_calls += dc;
+        d_total += dt;
+    }
+    println!(
+        "    {:<12} today {:>5} calls {:>10} tokens · all {:>5} calls {:>10} tokens ({} in + {} out)",
+        "TOTAL", d_calls, d_total, t_calls, t_total, t_in, t_out
+    );
+    println!();
+    Ok(())
+}
+
+/// `/status` chat command: compact view of the active session and permissions.
+fn status_chat(agent: &Agent, cfg: &Config, dir: &Path, store: &Store, session: &str, uptime_secs: f64) {
+    let provider = cfg.provider.clone();
+    let model = active_model_for(cfg, agent, &provider);
+    let model_label = if model.trim().is_empty() { "(auto)".to_string() } else { model };
+    let routes = agent.router.as_ref().map(|r| r.describe().join(" | ")).unwrap_or_else(|| "(none)".into());
+    let allowed = if cfg.allowed_tools.is_empty() {
+        "(none)".to_string()
+    } else {
+        cfg.allowed_tools.join(", ")
+    };
+    println!();
+    println!("  {} {}", ui::accent("✻ status"), ui::dim(&format!("uptime {:.0}s", uptime_secs)));
+    println!("    {:<13} {} · {}", "session", session, dir.display());
+    println!("    {:<13} {} · {}", "provider", provider, model_label);
+    println!("    {:<13} {}", "routes", truncate(&routes, 200));
+    println!("    {:<13} {}", "workspace", agent.workspace.display());
+    println!(
+        "    {:<13} mode={} · require_approval={} · auto_approve={}",
+        "permissions",
+        cfg.permission_mode,
+        if cfg.require_approval { "on" } else { "off" },
+        if agent.auto_approve { "on" } else { "off" }
+    );
+    println!("    {:<13} {}", "allowed_tools", truncate(&allowed, 160));
+    println!(
+        "    {:<13} auto_build={} · auto_fallback={} · restore_on_unverified={} · auto_compact={}",
+        "automation",
+        if cfg.auto_build { "on" } else { "off" },
+        if cfg.auto_fallback { "on" } else { "off" },
+        if cfg.restore_on_unverified { "on" } else { "off" },
+        if cfg.auto_compact { "on" } else { "off" }
+    );
+    match store.latest_task(session) {
+        Ok(Some(t)) => {
+            let err = t.error.as_deref().filter(|e| !e.trim().is_empty());
+            println!(
+                "    {:<13} {} · {} · verified={} · {}",
+                "latest task",
+                t.id,
+                t.status,
+                t.verified,
+                truncate(&t.objective, 70)
+            );
+            if let Some(e) = err {
+                println!("    {:<13} {}", "", ui::dim(&truncate(e, 160)));
+            }
+        }
+        Ok(None) => println!("    {:<13} {}", "latest task", "(none yet in this session)"),
+        Err(e) => println!("    {:<13} error: {}", "latest task", e),
+    }
+    println!();
+}
+
+/// Expand `@path` mentions in chat input into attached workspace file contents.
+fn expand_file_mentions(workspace: &Path, input: &str) -> String {
+    const PER_FILE: usize = 4000;
+    const TOTAL: usize = 12000;
+    const MAX_FILES: usize = 4;
+    let mut attachments = String::new();
+    let mut total = 0usize;
+    let mut count = 0usize;
+    let ws_canon = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    for raw in input.split_whitespace() {
+        if count >= MAX_FILES || total >= TOTAL {
+            break;
+        }
+        let mut p = match raw.strip_prefix('@') {
+            Some(p) if !p.is_empty() => p,
+            _ => continue,
+        };
+        p = p.trim_matches(|c| c == '"' || c == '\'' || c == ',' || c == ';' || c == ')' || c == ']' || c == '}');
+        if p.is_empty() {
+            continue;
+        }
+        let rel = Path::new(p);
+        if rel.is_absolute() || p.contains("..") {
+            continue;
+        }
+        let file_name = rel.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        if evo::checkpoint::is_secret_name(&file_name) || tools::is_secret_path(p) {
+            continue;
+        }
+        let full = workspace.join(rel);
+        let canon = match std::fs::canonicalize(&full) {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        if !canon.starts_with(&ws_canon) || !canon.is_file() {
+            continue;
+        }
+        let text = match std::fs::read_to_string(&canon) {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        let cap = PER_FILE.min(TOTAL - total);
+        let clipped = truncate(&text, cap);
+        total += clipped.chars().count();
+        count += 1;
+        attachments.push_str(&format!("\n\n[Attached file: {}]\n```\n{}\n```", p, clipped));
+    }
+    if attachments.is_empty() {
+        input.to_string()
+    } else {
+        format!("{}{}", input, attachments)
+    }
+}
+
 async fn make_agent(dir: &Path, cfg: Config, opts: AgentOptions) -> Result<Agent> {
     evo::runtime::build_agent(dir, cfg, opts).await
 }
@@ -1084,14 +1257,43 @@ async fn run(cli: Cli, dir: &Path) -> Result<()> {
                 ui::header(&cfg.provider, &mode, &models);
             }
             let started = std::time::Instant::now();
-            let task_res = agent
-                .run_task(&objective, RunOptions { session_id: args.session, max_steps: args.max_steps })
-                .await;
+            let task_res = {
+                let _esc = evo::cancel::begin();
+                agent
+                    .run_task(&objective, RunOptions { session_id: args.session, max_steps: args.max_steps })
+                    .await
+            };
             agent.wait_background().await;
+            tools::stop_all_background();
             evo::browser::shutdown().await;
             let task = task_res?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&task)?);
+            } else if task.status == "paused" {
+                println!();
+                println!(
+                    "  {} {} {}",
+                    ui::warn("⏸"),
+                    ui::warn("task paused"),
+                    ui::dim(&format!("({:.1}s · {})", started.elapsed().as_secs_f64(), task.id))
+                );
+                if let Some(e) = &task.error {
+                    println!("  {}", ui::dim(e));
+                }
+                println!();
+            } else if task.status == "cancelled" {
+                println!();
+                println!(
+                    "  {} {} {}",
+                    ui::warn("⏹"),
+                    ui::warn("task cancelled"),
+                    ui::dim(&format!("({:.1}s · {})", started.elapsed().as_secs_f64(), task.id))
+                );
+                if let Some(e) = &task.error {
+                    println!("  {}", ui::dim(e));
+                }
+                println!("  {}", ui::dim(&format!("Resume with 'evo tasks resume {}' or '/continue' in chat.", task.id)));
+                println!();
             } else {
                 ui::answer(
                     &task.result.clone().unwrap_or_default(),
@@ -1126,7 +1328,7 @@ async fn run(cli: Cli, dir: &Path) -> Result<()> {
                 .to_string();
             ui::banner(&cfg.provider, &mode, &models, &workspace);
             let mut session = db::new_id("sess");
-            let mut resume_info: Option<(usize, String)> = None;
+            let mut resume_info: Option<(usize, usize, String)> = None;
             if resume {
                 let store = Store::open(&config::db_path(dir))?;
                 let sessions = store.list_sessions(30)?;
@@ -1141,13 +1343,22 @@ async fn run(cli: Cli, dir: &Path) -> Result<()> {
                             agent.chat_history.push(Message::assistant(answer));
                         }
                     }
+                    let (unfinished, notes) = store.load_session_resume_notes(&chosen.id)?;
+                    if !notes.is_empty() {
+                        agent.chat_history.push(Message::user(format!(
+                            "[Prior unfinished attempts in this resumed session]\n{}\n[Use `fs_list` once if you need to check existing files, then proceed directly.]",
+                            notes.join("\n")
+                        )));
+                    }
                     session = chosen.id.clone();
-                    resume_info = Some((turns, chosen.title.clone()));
+                    resume_info = Some((turns, unfinished, chosen.title.clone()));
                 } else {
                     println!("  {}", ui::dim("No session selected. Starting a new chat."));
                 }
             }
             ui::chat_header(&session, agent.auto_approve, resume_info.clone());
+            let chat_store = Store::open(&config::db_path(dir))?;
+            let chat_started = std::time::Instant::now();
             loop {
                 let line = match ui::read_chat_input()? {
                     Some(line) => line,
@@ -1162,6 +1373,79 @@ async fn run(cli: Cli, dir: &Path) -> Result<()> {
                 if line == "/exit" || line == "/quit" {
                     println!("  {}", ui::dim("Bye. Session saved."));
                     break;
+                }
+                if line == "/continue" || line == "/retry" {
+                    match chat_store.latest_resumable_task(&session)? {
+                        Some(t) => {
+                            println!(
+                                "  {} {} {}",
+                                ui::accent("▶"),
+                                ui::dim("continuing"),
+                                ui::dim(&format!("{} · {}", t.id, truncate(&t.objective, 70)))
+                            );
+                            println!();
+                            let started = std::time::Instant::now();
+                            let resume_res = {
+                                let _esc = evo::cancel::begin();
+                                agent.resume_task(&t.id, None).await
+                            };
+                            match resume_res {
+                                Ok(task) if task.status == "paused" => {
+                                    println!();
+                                    println!(
+                                        "  {} {} {}",
+                                        ui::warn("⏸"),
+                                        ui::warn("task paused"),
+                                        ui::dim(&format!(
+                                            "({:.1}s · {})",
+                                            started.elapsed().as_secs_f64(),
+                                            task.id
+                                        ))
+                                    );
+                                    if let Some(note) = &task.error {
+                                        println!("  {}", ui::dim(note));
+                                    }
+                                    println!();
+                                }
+                                Ok(task) if task.status == "cancelled" => {
+                                    println!();
+                                    println!(
+                                        "  {} {} {}",
+                                        ui::warn("⏹"),
+                                        ui::warn("task cancelled"),
+                                        ui::dim(&format!(
+                                            "({:.1}s · {})",
+                                            started.elapsed().as_secs_f64(),
+                                            task.id
+                                        ))
+                                    );
+                                    if let Some(note) = &task.error {
+                                        println!("  {}", ui::dim(note));
+                                    }
+                                    println!("  {}", ui::dim("Type /continue to resume this task."));
+                                    println!();
+                                }
+                                Ok(task) => ui::answer(
+                                    &task.result.clone().unwrap_or_default(),
+                                    task.verified,
+                                    started.elapsed().as_secs_f64(),
+                                    &task.id,
+                                ),
+                                Err(e) => {
+                                    println!("  {} {} {:#}", ui::err("✘"), ui::err("error"), e);
+                                    println!();
+                                }
+                            }
+                        }
+                        None => {
+                            println!(
+                                "  {} {}",
+                                ui::warn("⚠"),
+                                ui::dim("no paused, failed or cancelled task in this session to continue")
+                            );
+                        }
+                    }
+                    continue;
                 }
                 if line == "/yes" {
                     agent.auto_approve = !agent.auto_approve;
@@ -1209,22 +1493,190 @@ async fn run(cli: Cli, dir: &Path) -> Result<()> {
                     }
                     continue;
                 }
+                if line == "/plan" {
+                    match chat_store.latest_task(&session) {
+                        Ok(Some(t)) => {
+                            let steps = chat_store.list_steps(&t.id).unwrap_or_default();
+                            println!();
+                            println!(
+                                "  {} {} {}",
+                                ui::accent("#"),
+                                ui::accent("plan"),
+                                ui::dim(&format!("task {} · status {}", t.id, t.status))
+                            );
+                            if steps.is_empty() {
+                                println!("    {}", ui::dim("(no plan steps recorded for this task)"));
+                            }
+                            for s in steps {
+                                let mark = match s.status.as_str() {
+                                    "completed" => ui::ok("✔"),
+                                    "in_progress" => ui::warn("▸"),
+                                    "skipped" => ui::dim("–"),
+                                    _ => ui::dim("○"),
+                                };
+                                println!("    {} {} {}", mark, ui::dim(&format!("[{}]", s.status)), s.description);
+                            }
+                            println!();
+                        }
+                        Ok(None) => println!("  {} {}", ui::warn("⚠"), ui::dim("no task in this session yet")),
+                        Err(e) => println!("  {} {:#}", ui::err("✘"), e),
+                    }
+                    continue;
+                }
+                if line == "/diff" {
+                    match chat_store.latest_task(&session) {
+                        Ok(Some(t)) => {
+                            if !evo::checkpoint::exists(dir, &t.id) {
+                                println!("  {} {}", ui::warn("⚠"), ui::dim(&format!("no workspace snapshot exists for task {}", t.id)));
+                            } else {
+                                match evo::checkpoint::diff(dir, &agent.workspace, &t.id) {
+                                    Ok(d) if d.trim().is_empty() => println!(
+                                        "  {} {}",
+                                        ui::accent("diff"),
+                                        ui::dim(&format!("no workspace changes relative to the snapshot for task {}", t.id))
+                                    ),
+                                    Ok(d) => {
+                                        println!();
+                                        println!("  {} {}", ui::accent("diff"), ui::dim(&format!("task {} (snapshot -> current workspace)", t.id)));
+                                        for l in d.lines() {
+                                            let styled = if l.starts_with('+') {
+                                                ui::ok(l)
+                                            } else if l.starts_with('-') {
+                                                ui::err(l)
+                                            } else if l.starts_with("---") || l.starts_with("+++") {
+                                                ui::accent(l)
+                                            } else {
+                                                ui::dim(l)
+                                            };
+                                            println!("{}", styled);
+                                        }
+                                        println!();
+                                    }
+                                    Err(e) => println!("  {} {:#}", ui::err("✘"), e),
+                                }
+                            }
+                        }
+                        Ok(None) => println!("  {} {}", ui::warn("⚠"), ui::dim("no task in this session yet")),
+                        Err(e) => println!("  {} {:#}", ui::err("✘"), e),
+                    }
+                    continue;
+                }
+                if line == "/undo" {
+                    match chat_store.latest_task(&session) {
+                        Ok(Some(t)) => {
+                            if !evo::checkpoint::exists(dir, &t.id) {
+                                println!("  {} {}", ui::warn("⚠"), ui::dim(&format!("no workspace snapshot exists for task {}", t.id)));
+                            } else {
+                                match evo::checkpoint::restore(dir, &agent.workspace, &t.id) {
+                                    Ok(summary) => println!(
+                                        "  {} {} {}",
+                                        ui::accent("↺"),
+                                        ui::ok("workspace restored"),
+                                        ui::dim(&format!("task {} · {}", t.id, summary))
+                                    ),
+                                    Err(e) => println!("  {} {:#}", ui::err("✘"), e),
+                                }
+                            }
+                        }
+                        Ok(None) => println!("  {} {}", ui::warn("⚠"), ui::dim("no task in this session yet")),
+                        Err(e) => println!("  {} {:#}", ui::err("✘"), e),
+                    }
+                    continue;
+                }
+                if line == "/cost" {
+                    if let Err(e) = cost_chat(&chat_store) {
+                        println!("  {} {:#}", ui::err("✘"), e);
+                    }
+                    continue;
+                }
+                if line == "/status" {
+                    status_chat(&agent, &cfg, dir, &chat_store, &session, chat_started.elapsed().as_secs_f64());
+                    continue;
+                }
+                if line == "/compact" {
+                    let before = agent.chat_history.len();
+                    match agent.compact_chat_history().await {
+                        Ok(Some((removed, before_chars, after_chars))) => {
+                            println!(
+                                "  {} {}",
+                                ui::accent("✻ compacted"),
+                                ui::dim(&format!(
+                                    "{} earlier messages summarized ({} total -> {} remaining, {} -> {} chars)",
+                                    removed,
+                                    before,
+                                    agent.chat_history.len(),
+                                    before_chars,
+                                    after_chars
+                                ))
+                            );
+                        }
+                        Ok(None) => println!(
+                            "  {} {}",
+                            ui::accent("✻"),
+                            ui::dim(&format!("chat history is still small ({} messages); nothing to compact yet", before))
+                        ),
+                        Err(e) => println!("  {} {:#}", ui::err("✘"), e),
+                    }
+                    continue;
+                }
                 if line.starts_with('/') {
                     println!("  {} unknown command {} — try /help", ui::warn("⚠"), ui::dim(&line));
                     continue;
                 }
                 println!();
+                let expanded_line = expand_file_mentions(&agent.workspace, &line);
                 let started = std::time::Instant::now();
-                match agent
-                    .run_task(&line, RunOptions { session_id: Some(session.clone()), max_steps: None })
-                    .await
-                {
-                    Ok(task) => ui::answer(
-                        &task.result.clone().unwrap_or_default(),
-                        task.verified,
-                        started.elapsed().as_secs_f64(),
-                        &task.id,
-                    ),
+                let run_res = {
+                    let _esc = evo::cancel::begin();
+                    agent
+                        .run_task(&expanded_line, RunOptions { session_id: Some(session.clone()), max_steps: None })
+                        .await
+                };
+                match run_res {
+                    Ok(task) => {
+                        if task.status == "paused" {
+                            println!();
+                            println!(
+                                "  {} {} {}",
+                                ui::warn("⏸"),
+                                ui::warn("task paused"),
+                                ui::dim(&format!(
+                                    "({:.1}s · {})",
+                                    started.elapsed().as_secs_f64(),
+                                    task.id
+                                ))
+                            );
+                            if let Some(note) = &task.error {
+                                println!("  {}", ui::dim(note));
+                            }
+                            println!("  {}", ui::dim("Type /continue to resume this task."));
+                            println!();
+                        } else if task.status == "cancelled" {
+                            println!();
+                            println!(
+                                "  {} {} {}",
+                                ui::warn("⏹"),
+                                ui::warn("task cancelled"),
+                                ui::dim(&format!(
+                                    "({:.1}s · {})",
+                                    started.elapsed().as_secs_f64(),
+                                    task.id
+                                ))
+                            );
+                            if let Some(note) = &task.error {
+                                println!("  {}", ui::dim(note));
+                            }
+                            println!("  {}", ui::dim("Type /continue to resume this task."));
+                            println!();
+                        } else {
+                            ui::answer(
+                                &task.result.clone().unwrap_or_default(),
+                                task.verified,
+                                started.elapsed().as_secs_f64(),
+                                &task.id,
+                            );
+                        }
+                    }
                     Err(e) => {
                         println!("  {} {} {:#}", ui::err("✘"), ui::err("error"), ui::dim(""));
                         println!("  {}", e);
@@ -1233,6 +1685,7 @@ async fn run(cli: Cli, dir: &Path) -> Result<()> {
                 }
             }
             agent.wait_background().await;
+            tools::stop_all_background();
             evo::browser::shutdown().await;
         }
         Commands::Tasks { cmd } => {
@@ -1267,7 +1720,45 @@ async fn run(cli: Cli, dir: &Path) -> Result<()> {
                     store.set_task_status(&id, "cancelled")?;
                     println!("task {} was '{}' -> now 'cancelled'", id, t.status);
                 }
-                TasksCmd::Resume { id, yes, json, max_steps } => {
+                TasksCmd::Resume { id, yes, json, max_steps, wait } => {
+                    if wait {
+                        let task = store
+                            .get_task(&id)?
+                            .ok_or_else(|| anyhow!("task '{}' not found", id))?;
+                        if task.status == "completed" {
+                            if json {
+                                println!("{}", serde_json::to_string_pretty(&task)?);
+                            } else {
+                                println!("task {} is already completed; nothing to resume", id);
+                            }
+                            return Ok(());
+                        }
+                        let ra = task.resume_after.clone().ok_or_else(|| {
+                            anyhow!(
+                                "task '{}' has no scheduled resume_after time; run without --wait to resume now",
+                                id
+                            )
+                        })?;
+                        let due = chrono::DateTime::parse_from_rfc3339(&ra)
+                            .map(|d| d.with_timezone(&chrono::Utc))
+                            .map_err(|e| anyhow!("invalid resume_after '{}': {}", ra, e))?;
+                        let now = chrono::Utc::now();
+                        if due > now {
+                            let dur = (due - now).to_std().unwrap_or_default();
+                            let msg = format!(
+                                "task {} is waiting for quota reset at {} (about {}m); sleeping...",
+                                id,
+                                ra,
+                                (dur.as_secs() + 59) / 60
+                            );
+                            if json {
+                                eprintln!("{}", msg);
+                            } else {
+                                println!("{}", msg);
+                            }
+                            tokio::time::sleep(dur).await;
+                        }
+                    }
                     let cfg = Config::load(dir)?;
                     let opts = AgentOptions {
                         auto_approve: yes,
@@ -1277,8 +1768,12 @@ async fn run(cli: Cli, dir: &Path) -> Result<()> {
                         quiet: false,
                     };
                     let mut agent = make_agent(dir, cfg, opts).await?;
-                    let task_res = agent.resume_task(&id, max_steps).await;
+                    let task_res = {
+                        let _esc = evo::cancel::begin();
+                        agent.resume_task(&id, max_steps).await
+                    };
                     agent.wait_background().await;
+                    tools::stop_all_background();
                     evo::browser::shutdown().await;
                     let task = task_res?;
                     if json {
@@ -1292,7 +1787,28 @@ async fn run(cli: Cli, dir: &Path) -> Result<()> {
                         if let Some(e) = &task.error {
                             println!("note: {}", e);
                         }
+                        if task.status == "cancelled" {
+                            println!("resume again with: evo tasks resume {}", task.id);
+                        }
                     }
+                }
+                TasksCmd::Diff { id } => {
+                    let task = resolve_task(&store, id.as_deref())?;
+                    if !evo::checkpoint::exists(dir, &task.id) {
+                        println!("no workspace snapshot exists for task {}", task.id);
+                    } else {
+                        let d = evo::checkpoint::diff(dir, &config::workspace_dir(dir), &task.id)?;
+                        if d.trim().is_empty() {
+                            println!("no workspace changes relative to the snapshot for task {}", task.id);
+                        } else {
+                            println!("{}", d);
+                        }
+                    }
+                }
+                TasksCmd::Undo { id } => {
+                    let task = resolve_task(&store, id.as_deref())?;
+                    let summary = evo::checkpoint::restore(dir, &config::workspace_dir(dir), &task.id)?;
+                    println!("restored workspace for task {}: {}", task.id, summary);
                 }
             }
         }
@@ -1619,6 +2135,7 @@ async fn run(cli: Cli, dir: &Path) -> Result<()> {
                 max_output_chars: 8000,
                 sandbox: tools::Sandbox::from_config(&cfg),
                 browser_timeout: std::time::Duration::from_secs(cfg.browser_timeout_seconds),
+                outside_read_approved: false,
             };
             let r = tools::execute(&name, &parsed, &ctx).await;
             evo::browser::shutdown().await;
@@ -1638,6 +2155,7 @@ async fn run(cli: Cli, dir: &Path) -> Result<()> {
                     max_output_chars: 4000,
                     sandbox: tools::Sandbox::from_config(&cfg),
                     browser_timeout: std::time::Duration::from_secs(cfg.browser_timeout_seconds),
+                    outside_read_approved: false,
                 };
                 println!("sandbox mode: {}", cfg.sandbox);
                 let r1 = tools::execute("shell", &serde_json::json!({"command": "echo hello-from-sandbox"}), &ctx).await;

@@ -37,6 +37,8 @@ pub struct TaskRecord {
     pub learning_status: String,
     pub state_json: Option<String>,
     pub error: Option<String>,
+    /// RFC3339 time after which a quota-paused task can be resumed automatically.
+    pub resume_after: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     pub completed_at: Option<String>,
@@ -273,7 +275,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   id TEXT PRIMARY KEY, session_id TEXT, objective TEXT, status TEXT,
   current_step INTEGER DEFAULT 0, plan_version INTEGER DEFAULT 1, max_steps INTEGER DEFAULT 30,
   result TEXT, verified INTEGER DEFAULT 0, learning_status TEXT DEFAULT 'pending',
-  state_json TEXT, error TEXT, created_at TEXT, updated_at TEXT, completed_at TEXT
+  state_json TEXT, error TEXT, resume_after TEXT, created_at TEXT, updated_at TEXT, completed_at TEXT
 );
 CREATE TABLE IF NOT EXISTS task_steps (
   id TEXT PRIMARY KEY, task_id TEXT, idx INTEGER, description TEXT, status TEXT,
@@ -334,6 +336,8 @@ CREATE TABLE IF NOT EXISTS usage_events (
 );
 "#,
         )?;
+        // Older databases were created before resume_after existed.
+        let _ = self.conn.execute("ALTER TABLE tasks ADD COLUMN resume_after TEXT", []);
         Ok(())
     }
 
@@ -396,6 +400,61 @@ CREATE TABLE IF NOT EXISTS usage_events (
         Ok(out)
     }
 
+    /// Summarize unfinished/failed tasks in a session so `--resume` keeps context of prior attempts.
+    pub fn load_session_resume_notes(&self, session_id: &str) -> Result<(usize, Vec<String>)> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, objective, status, current_step, max_steps, COALESCE(error, '')
+             FROM tasks
+             WHERE session_id = ?1 AND status != 'completed'
+             ORDER BY created_at ASC, rowid ASC",
+        )?;
+        let rows: Vec<(String, String, String, i64, i64, String)> = stmt
+            .query_map(params![session_id], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        let total = rows.len();
+        let mut notes = Vec::new();
+        for (tid, obj, status, step, max_steps, err) in rows.into_iter().rev().take(2).collect::<Vec<_>>().into_iter().rev() {
+            let calls = self.list_tool_calls(&tid).unwrap_or_default();
+            let mut written: Vec<String> = Vec::new();
+            for c in &calls {
+                if c.tool == "fs_write" && c.success {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&c.arguments) {
+                        if let Some(p) = v.get("path").and_then(|x| x.as_str()) {
+                            if !written.iter().any(|w| w == p) {
+                                written.push(p.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            let mut line = format!(
+                "- task {} (status: {}, step {}/{}): {}",
+                tid,
+                status,
+                step,
+                max_steps,
+                crate::providers::truncate(&obj, 160)
+            );
+            if !written.is_empty() {
+                line.push_str(&format!(" | files written: {}", written.join(", ")));
+            }
+            if !err.trim().is_empty() {
+                line.push_str(&format!(" | error: {}", crate::providers::truncate(err.trim(), 240)));
+            }
+            notes.push(line);
+        }
+        Ok((total, notes))
+    }
+
     pub fn create_task(&self, session_id: &str, objective: &str, max_steps: i64) -> Result<TaskRecord> {
         let id = new_id("task");
         let ts = now();
@@ -424,6 +483,7 @@ CREATE TABLE IF NOT EXISTS usage_events (
                     learning_status: r.get("learning_status")?,
                     state_json: r.get("state_json")?,
                     error: r.get("error")?,
+                    resume_after: r.get("resume_after")?,
                     created_at: r.get("created_at")?,
                     updated_at: r.get("updated_at")?,
                     completed_at: r.get("completed_at")?,
@@ -445,6 +505,54 @@ CREATE TABLE IF NOT EXISTS usage_events (
             }
         }
         Ok(out)
+    }
+
+    /// Most recent paused or failed task in a session that can be resumed.
+    pub fn latest_resumable_task(&self, session_id: &str) -> Result<Option<TaskRecord>> {
+        let id: Option<String> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id FROM tasks WHERE session_id = ?1 AND status IN ('paused', 'failed', 'cancelled') ORDER BY rowid DESC LIMIT 1",
+            )?;
+            stmt.query_row(params![session_id], |r| r.get(0)).optional()?
+        };
+        match id {
+            Some(id) => self.get_task(&id),
+            None => Ok(None),
+        }
+    }
+
+    /// Most recent task in a session regardless of status.
+    pub fn latest_task(&self, session_id: &str) -> Result<Option<TaskRecord>> {
+        let id: Option<String> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id FROM tasks WHERE session_id = ?1 ORDER BY rowid DESC LIMIT 1",
+            )?;
+            stmt.query_row(params![session_id], |r| r.get(0)).optional()?
+        };
+        match id {
+            Some(id) => self.get_task(&id),
+            None => Ok(None),
+        }
+    }
+
+    /// Most recent task overall regardless of status.
+    pub fn latest_task_any(&self) -> Result<Option<TaskRecord>> {
+        let id: Option<String> = {
+            let mut stmt = self.conn.prepare("SELECT id FROM tasks ORDER BY rowid DESC LIMIT 1")?;
+            stmt.query_row([], |r| r.get(0)).optional()?
+        };
+        match id {
+            Some(id) => self.get_task(&id),
+            None => Ok(None),
+        }
+    }
+
+    pub fn set_task_resume_after(&self, id: &str, resume_after: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tasks SET resume_after=?2, updated_at=?3 WHERE id=?1",
+            params![id, resume_after, now()],
+        )?;
+        Ok(())
     }
 
     pub fn update_task(&self, id: &str, status: &str, current_step: i64, result: Option<&str>, verified: bool, state_json: Option<&str>, error: Option<&str>, completed: bool) -> Result<()> {
@@ -497,6 +605,19 @@ CREATE TABLE IF NOT EXISTS usage_events (
             self.conn.execute(
                 "INSERT INTO task_steps (id, task_id, idx, description, status, created_at, updated_at) VALUES (?1,?2,?3,?4,'pending',?5,?5)",
                 params![new_id("step"), task_id, i as i64, s, ts],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Replace the plan while preserving per-step statuses (pending/in_progress/completed).
+    pub fn replace_steps_with_status(&self, task_id: &str, steps: &[(String, String)]) -> Result<()> {
+        self.conn.execute("DELETE FROM task_steps WHERE task_id=?1", params![task_id])?;
+        let ts = now();
+        for (i, (desc, status)) in steps.iter().enumerate() {
+            self.conn.execute(
+                "INSERT INTO task_steps (id, task_id, idx, description, status, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?6)",
+                params![new_id("step"), task_id, i as i64, desc, status, ts],
             )?;
         }
         Ok(())
@@ -658,6 +779,29 @@ CREATE TABLE IF NOT EXISTS usage_events (
                 let mapped = stmt.query_map(params![provider], row_to_usage)?;
                 mapped.collect::<std::result::Result<Vec<_>, _>>()?
             }
+        };
+        Ok(rows)
+    }
+
+    /// Usage totals grouped by provider: (provider, requests, prompt, completion, total).
+    pub fn usage_by_provider(&self, since: Option<&str>) -> Result<Vec<(String, u64, u64, u64, u64)>> {
+        let map = |r: &Row<'_>| -> rusqlite::Result<(String, u64, u64, u64, u64)> {
+            Ok((
+                r.get(0)?,
+                r.get::<_, i64>(1)?.max(0) as u64,
+                r.get::<_, i64>(2)?.max(0) as u64,
+                r.get::<_, i64>(3)?.max(0) as u64,
+                r.get::<_, i64>(4)?.max(0) as u64,
+            ))
+        };
+        let sql = match since {
+            Some(_) => "SELECT provider, COUNT(*), COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0), COALESCE(SUM(total_tokens),0) FROM usage_events WHERE created_at >= ?1 GROUP BY provider ORDER BY SUM(total_tokens) DESC",
+            None => "SELECT provider, COUNT(*), COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0), COALESCE(SUM(total_tokens),0) FROM usage_events GROUP BY provider ORDER BY SUM(total_tokens) DESC",
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = match since {
+            Some(s) => stmt.query_map(params![s], map)?.collect::<std::result::Result<Vec<_>, _>>()?,
+            None => stmt.query_map([], map)?.collect::<std::result::Result<Vec<_>, _>>()?,
         };
         Ok(rows)
     }
